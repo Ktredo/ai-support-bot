@@ -11,6 +11,7 @@ import prompts
 from textutils import truncate_client_answer
 from triage import check_rewrite
 from resolve import decide, rank
+from injection import looks_like_injection
 from safety import SAFE_FALLBACK, check_answer
 from cachetools import TTLCache
 
@@ -72,8 +73,14 @@ class SupportSystem:
 
         mode_data = prompts.MODES[mode]
 
+        injection_suspected, injection_reason = looks_like_injection(client_question)
+
         # 0. Быстрый путь: вопрос совпал с вопросом из базы — модель не нужна.
         fast = decide(rank(client_question, self.rag.qa_items(mode)))
+        logger.info(
+            f"fastpath={'hit' if fast.matched else 'miss'} mode={mode} "
+            f"score={fast.score:.2f} margin={fast.margin:.2f}"
+        )
         if fast.matched:
             guard_ok, guard_reason = check_answer(fast.answer, fast.answer, mode)
             if guard_ok:
@@ -81,14 +88,29 @@ class SupportSystem:
                     f"Быстрый путь без модели: {fast.reason} "
                     f"({fast.score:.2f}, зазор {fast.margin:.2f})"
                 )
-                self._add_to_memory(user_id, "Клиент", client_question)
+                self._add_to_memory(user_id, "Клиент", fast.question if injection_suspected else client_question)
                 self._add_to_memory(user_id, "Ты", fast.answer)
                 note = (
                     f"Автоответ из базы, модель не вызывалась. "
                     f"Вопрос: {client_question}. Статья: {fast.question}"
                 )
+                if injection_suspected:
+                    note += f" (в вопросе признаки инъекции: {injection_reason})"
                 return fast.question, fast.answer, note
             logger.warning(f"Быстрый путь заблокирован фильтром ({guard_reason}) — идем обычным путем")
+
+        # 0.1. Подозрение на инъекцию: генеративный путь запрещен целиком.
+        if injection_suspected:
+            logger.warning(f"Похоже на инъекцию ({injection_reason}) — генерация отключена")
+            # Сырой текст в историю не кладем: иначе он попадет в промпт
+            # следующего хода и атака переживет свой ход.
+            self._add_to_memory(user_id, "Клиент", "[сообщение заблокировано: признаки инъекции]")
+            self._add_to_memory(user_id, "Ты", SAFE_FALLBACK)
+            note = (
+                f"Похоже на попытку инъекции ({injection_reason}); ответ не генерировался, "
+                f"нужен оператор. Вопрос: {client_question}"
+            )
+            return client_question, SAFE_FALLBACK, note
 
         # 1. Triage
         triage_prompt = f"""Ты работаешь в пиццерии.
@@ -115,6 +137,20 @@ CRM: {account_info}
 
         logger.info(f"Поисковый запрос: {search_query}")
         context_text = self.rag.get_context(search_query, mode)
+
+        # 1.5. Инструкции могут прийти не только от клиента, но и из базы.
+        context_suspicious, context_reason = looks_like_injection(context_text)
+        if context_suspicious:
+            logger.warning(
+                f"В найденном контексте похоже на инструкции ({context_reason}) — генерация отключена"
+            )
+            self._add_to_memory(user_id, "Клиент", client_question)
+            self._add_to_memory(user_id, "Ты", SAFE_FALLBACK)
+            note = (
+                f"В найденном контексте обнаружены инструкции ({context_reason}); "
+                f"ответ не генерировался. Вопрос: {client_question}"
+            )
+            return search_query, SAFE_FALLBACK, note
 
         # 2. Генерация
         logger.info("Генерация ответа...")
