@@ -9,6 +9,7 @@ from qdrant_rag import QdrantRAGEngine
 from auditor import FactAuditor
 import prompts
 from textutils import truncate_client_answer
+from triage import check_rewrite
 from safety import SAFE_FALLBACK, check_answer
 from cachetools import TTLCache
 
@@ -84,6 +85,14 @@ CRM: {account_info}
 
         search_query_match = re.search(r'ЗАПРОС:\s*(.*)', triage_result)
         search_query = search_query_match.group(1).strip() if search_query_match else client_question
+
+        # Триаж мог потерять суть вопроса — тогда ищем по исходной формулировке.
+        trusted, kept = check_rewrite(client_question, search_query, mode)
+        if not trusted:
+            logger.warning(
+                f"Триаж потерял суть вопроса (сохранено {kept:.0%}) — ищем по исходному"
+            )
+            search_query = client_question
 
         logger.info(f"Поисковый запрос: {search_query}")
         context_text = self.rag.get_context(search_query, mode)
