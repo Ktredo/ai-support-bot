@@ -1,38 +1,54 @@
 # qdrant_rag.py
 import os
-import re 
-import uuid
+import re
 import logging
 from qdrant_client import QdrantClient
 from qdrant_client.http import models
 from sentence_transformers import SentenceTransformer
 from rank_bm25 import BM25Okapi
 
+from index_meta import (
+    META_VERSION,
+    chunks_fingerprint,
+    needs_reindex,
+    point_id,
+    read_meta,
+    write_meta,
+)
+
 logger = logging.getLogger("RAG_Qdrant")
+
+EMBEDDING_MODEL = "intfloat/multilingual-e5-small"
+VECTOR_SIZE = 384
+
 
 class QdrantRAGEngine:
     def __init__(self, txt_path: str, db_path: str = "qdrant_db"):
         self.txt_path = txt_path
+        self.db_path = db_path
         self.collection_name = "knowledge_base"
-        
+
         logger.info("Загрузка модели эмбеддингов...")
-        self.embedder = SentenceTransformer('intfloat/multilingual-e5-small')
-        
+        self.embedder = SentenceTransformer(EMBEDDING_MODEL)
+
         self.client = QdrantClient(path=db_path)
-        
+
         self.chunks = []
         self.bm25 = None
-        
+
         self._init_collection()
         self._index_data()
         self._init_bm25()
 
-    def _init_collection(self):
+    def _collection_exists(self) -> bool:
         collections = self.client.get_collections().collections
-        if not any(c.name == self.collection_name for c in collections):
+        return any(c.name == self.collection_name for c in collections)
+
+    def _init_collection(self):
+        if not self._collection_exists():
             self.client.create_collection(
                 collection_name=self.collection_name,
-                vectors_config=models.VectorParams(size=384, distance=models.Distance.COSINE)
+                vectors_config=models.VectorParams(size=VECTOR_SIZE, distance=models.Distance.COSINE)
             )
 
     def _load_chunks(self):
@@ -45,13 +61,13 @@ class QdrantRAGEngine:
         # Разделяем текст на блоки по пустым строкам (двойной перенос)
         # Это идеально работает и для "ВОПРОС-ОТВЕТ", и для обычных фактов
         blocks = re.split(r'\n\s*\n', text)
-        
+
         chunks = []
         for block in blocks:
             block = block.strip()
-            if not block or len(block) < 50: 
+            if not block or len(block) < 50:
                 continue
-            
+
             # Если блок получился слишком огромным (например, сплошной текст без абзацев)
             # То режем его по предложениям
             if len(block) > 1000:
@@ -73,22 +89,49 @@ class QdrantRAGEngine:
         logger.info(f"Нарезано {len(chunks)} кусков (Q&A и факты).")
         return chunks
 
+    def _recreate_collection(self):
+        if self._collection_exists():
+            self.client.delete_collection(collection_name=self.collection_name)
+        self._init_collection()
+
     def _index_data(self):
         self.chunks = self._load_chunks()
-        count = self.client.count(collection_name=self.collection_name).count
-        
-        if count == 0 and self.chunks:
-            logger.info(f"Индексация {len(self.chunks)} кусков в Qdrant...")
-            points = []
-            for i, chunk in enumerate(self.chunks):
-                vector = self.embedder.encode(chunk).tolist()
-                points.append(
-                    models.PointStruct(id=str(uuid.uuid4()), vector=vector, payload={"text": chunk})
-                )
-            self.client.upsert(collection_name=self.collection_name, points=points)
-            logger.info("Индексация Qdrant завершена!")
-        else:
-            logger.info(f"База Qdrant уже содержит {count} векторов.")
+
+        if not self.chunks:
+            logger.warning("База знаний пуста — индексировать нечего.")
+            return
+
+        fingerprint = chunks_fingerprint(self.chunks, EMBEDDING_MODEL, VECTOR_SIZE)
+        points_count = self.client.count(collection_name=self.collection_name).count
+        reindex, reason = needs_reindex(
+            read_meta(self.db_path), fingerprint, points_count, len(self.chunks)
+        )
+
+        if not reindex:
+            logger.info(f"Индекс актуален: {points_count} векторов ({reason}).")
+            return
+
+        logger.info(f"Переиндексация ({reason}): {len(self.chunks)} кусков...")
+        self._recreate_collection()
+
+        points = [
+            models.PointStruct(
+                id=point_id(chunk),
+                vector=self.embedder.encode(chunk).tolist(),
+                payload={"text": chunk},
+            )
+            for chunk in self.chunks
+        ]
+        self.client.upsert(collection_name=self.collection_name, points=points)
+
+        write_meta(self.db_path, {
+            "version": META_VERSION,
+            "model": EMBEDDING_MODEL,
+            "vector_size": VECTOR_SIZE,
+            "chunks": len(self.chunks),
+            "fingerprint": fingerprint,
+        })
+        logger.info(f"Индекс пересобран: {len(points)} векторов.")
 
     def _init_bm25(self):
         """Инициализация лексического поиска (BM25)"""
@@ -107,7 +150,7 @@ class QdrantRAGEngine:
         q_emb = self.embedder.encode(question).tolist()
         qdrant_hits = self.client.query_points(
             collection_name=self.collection_name,
-            query=q_emb, 
+            query=q_emb,
             limit=10
         ).points
         qdrant_texts = [hit.payload["text"] for hit in qdrant_hits]
@@ -116,7 +159,7 @@ class QdrantRAGEngine:
         # УЛУЧШЕНИЕ: Очищаем вопрос от знаков препинания
         tokenized_query = re.findall(r'\w+', question.lower())
         bm25_scores = self.bm25.get_scores(tokenized_query)
-        
+
         top_bm25_indices = sorted(range(len(bm25_scores)), key=lambda i: bm25_scores[i], reverse=True)[:10]
         bm25_texts = [self.chunks[i] for i in top_bm25_indices]
 
@@ -132,5 +175,5 @@ class QdrantRAGEngine:
 
         # Берем топ-3
         best_texts = sorted(rrf_scores.items(), key=lambda item: item[1], reverse=True)[:3]
-        
+
         return "\n\n".join([text for text, score in best_texts])
