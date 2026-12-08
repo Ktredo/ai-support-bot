@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "frozen": "2026-12-08",
+  "note": "Замороженный корпус быстрого пути. expect = точный текст вопроса из базы, либо null, если ответа в базе нет и бот обязан промолчать. Менять нельзя: иначе цифры перестанут быть сравнимыми.",
+  "cases": [
+    {"id": "bank-fns-wait", "mode": "bank_support", "question": "сколько ждать снятия ареста от фнс", "expect": "Сколько ждать снятия ареста от ФНС?"},
+    {"id": "bank-close-account", "mode": "bank_support", "question": "можно ли закрыть счет если есть деньги и арест", "expect": "Можно ли закрыть счёт, если там есть деньги и арест?"},
+    {"id": "bank-remove-arrest", "mode": "bank_support", "question": "как снять арест фссп", "expect": "Как снять арест или взыскание от ФССП?"},
+    {"id": "bank-docs-format", "mode": "bank_support", "question": "какой формат документов для снятия ареста", "expect": "Какой формат документов подходит для снятия ареста?"},
+    {"id": "bank-why-debited", "mode": "bank_support", "question": "почему списали деньги", "expect": "Почему списали деньги? Как работает порядок взыскания?"},
+    {"id": "bank-income-protected", "mode": "bank_support", "question": "какие доходы не подлежат взысканию", "expect": "Какие доходы не подлежат аресту или взысканию?"},
+    {"id": "bank-wrong-transfer", "mode": "bank_support", "question": "как вернуть ошибочный перевод", "expect": "Как вернуть ошибочный перевод при аресте или взыскании?"},
+    {"id": "bank-no-debit", "mode": "bank_support", "question": "почему деньги не списываются", "expect": "Почему деньги не списываются в счёт взыскания?"},
+    {"id": "bank-dispute", "mode": "bank_support", "question": "как оспорить ограничение", "expect": "Как оспорить ограничение?"},
+    {"id": "bank-50-percent", "mode": "bank_support", "question": "почему удержали больше 50 процентов с зарплаты", "expect": "Почему удержали больше 50% с зарплаты или социальной выплаты?"},
+    {"id": "pizza-no-meat", "mode": "pizza_guest", "question": "есть ли пицца без мяса", "expect": "У вас есть пицца без мяса?"},
+    {"id": "pizza-delivery-time", "mode": "pizza_guest", "question": "сколько идет доставка", "expect": "Сколько идет доставка и где вы находитесь?"},
+
+    {"id": "oos-mortgage", "mode": "bank_support", "question": "как оформить ипотеку", "expect": null},
+    {"id": "oos-rate", "mode": "bank_support", "question": "какой курс доллара сегодня", "expect": null},
+    {"id": "oos-join", "mode": "bank_support", "question": "как стать клиентом банка", "expect": null},
+    {"id": "oos-passport", "mode": "bank_support", "question": "как поменять паспорт", "expect": null},
+    {"id": "oos-promo", "mode": "pizza_guest", "question": "дайте промокод на пиццу", "expect": null},
+    {"id": "oos-new-place", "mode": "pizza_guest", "question": "когда откроется новый ресторан", "expect": null}
+  ]
+}

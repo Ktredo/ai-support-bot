@@ -93,13 +93,17 @@ class FakeLLM:
 
 
 class FakeRag:
-    def __init__(self, context: str = CONTEXT):
+    def __init__(self, context: str = CONTEXT, qa=None):
         self.context = context
+        self.qa = list(qa or [])
         self.queries: list[tuple] = []
 
     def get_context(self, question: str, mode: str | None = None) -> str:
         self.queries.append((question, mode))
         return self.context
+
+    def qa_items(self, mode: str | None = None) -> list[tuple[str, str]]:
+        return list(self.qa)
 
 
 class NarrowAuditor:
@@ -124,14 +128,20 @@ class NarrowAuditor:
         return True, ""
 
 
-def make_system(answer: str, context: str = CONTEXT, triage: str = TRIAGE, note: str = NOTE):
+def make_system(
+    answer: str,
+    context: str = CONTEXT,
+    triage: str = TRIAGE,
+    note: str = NOTE,
+    qa=None,
+):
     """Собирает SupportSystem без __init__: не нужны ни Qdrant, ни эмбеддинги."""
     ensure_importable()
     from main import SupportSystem
 
     system = SupportSystem.__new__(SupportSystem)
     system.sessions = TTLCache(maxsize=1000, ttl=300)
-    system.rag = FakeRag(context)
+    system.rag = FakeRag(context, qa=qa)
     system.auditor = NarrowAuditor()
     system._ask_llm = FakeLLM(answer, triage=triage, note=note)
     return system

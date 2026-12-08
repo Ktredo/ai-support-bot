@@ -127,6 +127,20 @@ class QdrantRAGEngine:
         tokenized_corpus = [re.findall(r'\w+', doc.lower()) for doc in self.chunks]
         self.bm25 = BM25Okapi(tokenized_corpus)
 
+    def qa_items(self, mode: str | None = None) -> list[tuple[str, str]]:
+        """Пары (вопрос, ответ) базы для домена режима — вход быстрого пути."""
+        domain = kb.domain_for_mode(mode)
+        allowed = None if not domain else {domain, kb.COMMON_DOMAIN}
+
+        pairs: list[tuple[str, str]] = []
+        for item_domain, text in self.items:
+            if allowed is not None and item_domain not in allowed:
+                continue
+            qa = kb.parse_qa(text)
+            if qa:
+                pairs.append(qa)
+        return pairs
+
     def _domain_filter(self, domain: str | None):
         """Фильтр Qdrant: свой домен плюс общие факты."""
         if not domain:

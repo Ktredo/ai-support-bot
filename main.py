@@ -10,6 +10,7 @@ from auditor import FactAuditor
 import prompts
 from textutils import truncate_client_answer
 from triage import check_rewrite
+from resolve import decide, rank
 from safety import SAFE_FALLBACK, check_answer
 from cachetools import TTLCache
 
@@ -70,6 +71,24 @@ class SupportSystem:
         if not history_text: history_text = "История пуста."
 
         mode_data = prompts.MODES[mode]
+
+        # 0. Быстрый путь: вопрос совпал с вопросом из базы — модель не нужна.
+        fast = decide(rank(client_question, self.rag.qa_items(mode)))
+        if fast.matched:
+            guard_ok, guard_reason = check_answer(fast.answer, fast.answer, mode)
+            if guard_ok:
+                logger.info(
+                    f"Быстрый путь без модели: {fast.reason} "
+                    f"({fast.score:.2f}, зазор {fast.margin:.2f})"
+                )
+                self._add_to_memory(user_id, "Клиент", client_question)
+                self._add_to_memory(user_id, "Ты", fast.answer)
+                note = (
+                    f"Автоответ из базы, модель не вызывалась. "
+                    f"Вопрос: {client_question}. Статья: {fast.question}"
+                )
+                return fast.question, fast.answer, note
+            logger.warning(f"Быстрый путь заблокирован фильтром ({guard_reason}) — идем обычным путем")
 
         # 1. Triage
         triage_prompt = f"""Ты работаешь в пиццерии.

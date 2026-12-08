@@ -99,3 +99,16 @@ def load_chunks(path: str) -> list[tuple[str, str]]:
         for chunk in split_blocks(section):
             items.append((domain, chunk))
     return items
+
+
+def parse_qa(chunk: str) -> tuple[str, str] | None:
+    """Достает пару (вопрос, ответ) из чанка формата «ВОПРОС: … / ОТВЕТ: …»."""
+    if "ВОПРОС:" not in chunk or "ОТВЕТ:" not in chunk:
+        return None
+
+    head, _, tail = chunk.partition("ОТВЕТ:")
+    question = head.split("ВОПРОС:", 1)[1].strip()
+    answer = tail.strip()
+    if not question or not answer:
+        return None
+    return question, answer
