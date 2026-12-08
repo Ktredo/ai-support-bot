@@ -9,6 +9,7 @@ from qdrant_rag import QdrantRAGEngine
 from auditor import FactAuditor
 import prompts
 from textutils import truncate_client_answer
+from safety import SAFE_FALLBACK, check_answer
 from cachetools import TTLCache
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s | %(levelname)s | %(message)s', datefmt='%H:%M:%S')
@@ -102,7 +103,9 @@ CRM: {account_info}
         # 3. Self-Correction
         max_retries = 2
         for attempt in range(max_retries):
-            is_safe, feedback = self.auditor.audit(client_answer, context_text)
+            is_safe, feedback = self.auditor.audit(
+                client_answer, context_text, account_info, client_question
+            )
             if is_safe:
                 break
 
@@ -120,10 +123,16 @@ CRM: {account_info}
             client_answer = self._ask_llm(fix_prompt, temperature=0.3)
             client_answer = self._truncate_client_answer(client_answer, mode)
 
+        # 4. Выходной фильтр: второй барьер перед отправкой клиенту.
+        guard_ok, guard_reason = check_answer(client_answer, context_text, mode)
+        if not guard_ok:
+            logger.warning(f"Выходной фильтр заблокировал ответ: {guard_reason}")
+            client_answer = SAFE_FALLBACK
+
         self._add_to_memory(user_id, "Клиент", client_question)
         self._add_to_memory(user_id, "Ты", client_answer)
 
-        # 4. Заметка оператору
+        # 5. Заметка оператору
         op_prompt = f"""{mode_data['operator_note']}
         """.format(
             client_question=client_question,
