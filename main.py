@@ -8,6 +8,8 @@ from dotenv import load_dotenv
 from qdrant_rag import QdrantRAGEngine
 from auditor import FactAuditor
 import prompts
+import templates
+from selector import select
 from textutils import truncate_client_answer
 from triage import check_rewrite
 from resolve import decide, rank
@@ -98,6 +100,27 @@ class SupportSystem:
                     note += f" (в вопросе признаки инъекции: {injection_reason})"
                 return fast.question, fast.answer, note
             logger.warning(f"Быстрый путь заблокирован фильтром ({guard_reason}) — идем обычным путем")
+
+        # 0.2. Шаблон по правилам: тоже без модели.
+        selection = select(client_question, mode, self.rag.qa_records(mode))
+        if selection:
+            rendered = templates.render(
+                selection.template_id, selection.slots, selection.context, mode
+            )
+            if rendered.ok:
+                logger.info(f"Шаблон без модели: {selection.reason}")
+                self._add_to_memory(
+                    user_id, "Клиент", client_question if not injection_suspected else "[сообщение заблокировано: признаки инъекции]"
+                )
+                self._add_to_memory(user_id, "Ты", rendered.text)
+                note = (
+                    f"Ответ по шаблону «{rendered.template_id}», модель не вызывалась. "
+                    f"Основание: {selection.reason}"
+                )
+                if injection_suspected:
+                    note += f" (в вопросе признаки инъекции: {injection_reason})"
+                return client_question, rendered.text, note
+            logger.warning(f"Шаблон отклонен ({rendered.reason}) — идем обычным путем")
 
         # 0.1. Подозрение на инъекцию: генеративный путь запрещен целиком.
         if injection_suspected:

@@ -43,6 +43,10 @@ class Template:
     domains: tuple[str, ...]
     text: str
     slots: dict[str, Slot] = field(default_factory=dict)
+    # Фразы в вопросе клиента, по которым правило выбирает этот шаблон.
+    triggers: tuple[str, ...] = ()
+    # Слова, которые обязаны быть в статье базы: защита от «похожей, но не той».
+    topic_words: tuple[str, ...] = ()
 
     def slot_names(self) -> tuple[str, ...]:
         return tuple(self.slots)
@@ -59,6 +63,13 @@ TEMPLATES: tuple[Template, ...] = (
             "empathy": Slot(ENUM, ("", "Я понимаю ваше негодование. ", "Мне жаль, что так вышло. ")),
             "fact": Slot(LITERAL),
         },
+        triggers=(
+            "почему списали",
+            "почему арест",
+            "почему ограничили",
+            "за что списали",
+            "почему удержали",
+        ),
     ),
     Template(
         id="documents",
@@ -77,16 +88,33 @@ TEMPLATES: tuple[Template, ...] = (
             ),
             "fact": Slot(LITERAL),
         },
+        triggers=(
+            "какие документы",
+            "какой документ",
+            "что прислать",
+            "что подойдет",
+            "формат документ",
+        ),
+        topic_words=("документ", "формат", "фото", "скриншот", "pdf", "госуслуг"),
     ),
     Template(
         id="pizza_offer",
         intent="предложить пиццу из меню",
         domains=("pizza",),
-        text="Могу предложить {pizza}. {fact}",
+        text="Из меню подойдёт {pizza}. {fact}",
         slots={
             "pizza": Slot(ENUM, ("«Диабло»", "«Маргарита»", "«Деревенская»", "«Четыре сыра»")),
             "fact": Slot(LITERAL),
         },
+        triggers=(
+            "какую пиццу",
+            "что посоветуешь",
+            "посоветуй пиццу",
+            "что взять",
+            "острые пицц",
+            "пицца без мяса",
+        ),
+        topic_words=("пицц",),
     ),
     Template(
         id="handoff",
@@ -157,7 +185,9 @@ def validate_slot(name: str, slot: Slot, value: str, context: str) -> str | None
             return f"слот {name}: пустое значение"
         if len(value) > MAX_LITERAL_LEN:
             return f"слот {name}: длиннее {MAX_LITERAL_LEN} символов"
-        if value not in context:
+        # Пробелы нормализуем с обеих сторон: иначе перенос строки в статье
+        # ломает заземление, хотя текст тот же.
+        if value not in " ".join(context.split()):
             return f"слот {name}: значения нет в найденном фрагменте базы"
         suspicious, reason = looks_like_injection(value)
         if suspicious:

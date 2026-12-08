@@ -105,6 +105,12 @@ class FakeRag:
     def qa_items(self, mode: str | None = None) -> list[tuple[str, str]]:
         return list(self.qa)
 
+    def qa_records(self, mode: str | None = None) -> list[tuple[str, str, str]]:
+        return [
+            (question, answer, f"ВОПРОС: {question}\nОТВЕТ: {answer}")
+            for question, answer in self.qa
+        ]
+
 
 class NarrowAuditor:
     """Аудитор, работающий по узкому чек-листу из prompts.AUDITOR_PROMPT.

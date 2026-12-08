@@ -153,6 +153,13 @@ class SlotValidation(unittest.TestCase):
         self.assertFalse(rendered.ok)
         self.assertIn("инъекц", rendered.reason)
 
+    def test_literal_survives_line_breaks_in_context(self):
+        """Перенос строки в статье не должен ломать заземление."""
+        multiline = "ВОПРОС: Почему арест?\nОТВЕТ: Ограничения накладывает ФССП.\nСнять можно после постановления."
+        rendered = render("explain", {"empathy": "", "fact": FACT}, multiline, "bank_support")
+
+        self.assertTrue(rendered.ok, rendered.reason)
+
     def test_literal_is_length_limited(self):
         long_fact = "а" * 301
         rendered = render(

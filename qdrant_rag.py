@@ -141,6 +141,20 @@ class QdrantRAGEngine:
                 pairs.append(qa)
         return pairs
 
+    def qa_records(self, mode: str | None = None) -> list[tuple[str, str, str]]:
+        """Пары (вопрос, ответ, текст чанка) — вход правил выбора шаблона."""
+        domain = kb.domain_for_mode(mode)
+        allowed = None if not domain else {domain, kb.COMMON_DOMAIN}
+
+        records: list[tuple[str, str, str]] = []
+        for item_domain, text in self.items:
+            if allowed is not None and item_domain not in allowed:
+                continue
+            qa = kb.parse_qa(text)
+            if qa:
+                records.append((qa[0], qa[1], text))
+        return records
+
     def _domain_filter(self, domain: str | None):
         """Фильтр Qdrant: свой домен плюс общие факты."""
         if not domain:
