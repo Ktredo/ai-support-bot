@@ -68,6 +68,15 @@ class QdrantRAGEngine:
                 len(items),
                 ", ".join(f"{d}={n}" for d, n in sorted(by_domain.items())),
             )
+
+        parsed, unparsed = kb.parse_coverage(items)
+        if unparsed:
+            logger.warning(
+                "Быстрый путь не увидит %s из %s кусков: нет пары «ВОПРОС: … ОТВЕТ: …». "
+                "Если формат базы менялся — это тихая потеря статей.",
+                unparsed,
+                parsed + unparsed,
+            )
         return items
 
     def _recreate_collection(self):

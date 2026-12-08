@@ -17,7 +17,7 @@ from injection import looks_like_injection
 from safety import SAFE_FALLBACK, check_answer
 from cachetools import TTLCache
 
-logging.basicConfig(level=logging.INFO, format='%(asctime)s | %(levelname)s | %(message)s', datefmt='%H:%M:%S')
+logging.basicConfig(level=logging.INFO, format='%(asctime)s | %(levelname)s | %(message)s', datefmt='%Y-%m-%d %H:%M:%S')
 logger = logging.getLogger("Orchestrator")
 
 load_dotenv()
@@ -108,7 +108,7 @@ class SupportSystem:
                 selection.template_id, selection.slots, selection.context, mode
             )
             if rendered.ok:
-                logger.info(f"Шаблон без модели: {selection.reason}")
+                logger.info(f"template=hit id={rendered.template_id} mode={mode}")
                 self._add_to_memory(
                     user_id, "Клиент", client_question if not injection_suspected else "[сообщение заблокировано: признаки инъекции]"
                 )

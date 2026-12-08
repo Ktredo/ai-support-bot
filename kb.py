@@ -112,3 +112,13 @@ def parse_qa(chunk: str) -> tuple[str, str] | None:
     if not question or not answer:
         return None
     return question, answer
+
+
+def parse_coverage(items) -> tuple[int, int]:
+    """Сколько кусков разобрано как «ВОПРОС/ОТВЕТ», сколько нет.
+
+    Смена формата базы не роняет бота: кусок просто выпадает из быстрого пути.
+    Поэтому потерю надо считать и показывать, а не обнаруживать постфактум.
+    """
+    parsed = sum(1 for _, text in items if parse_qa(text))
+    return parsed, len(items) - parsed

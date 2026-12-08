@@ -130,25 +130,45 @@ class Refusals(unittest.TestCase):
 
         self.assertIsNone(selection)
 
-    def test_two_close_articles_are_refused(self):
+    def test_negative_article_is_not_chosen_for_a_positive_question(self):
         """Реальный случай: «почему списали» против «почему НЕ списываются».
 
-        Обе статьи близки по словам, и без зазора правило отвечало не на тот
-        вопрос — уверенно и красиво. Теперь отказ.
+        Раньше без полярности обе статьи были равны и правило отвечало не на тот
+        вопрос. Теперь отрицание штрафуется, и выбирается верная статья.
         """
-        wrong_article = (
+        negative_article = (
             "Почему деньги не списываются в счёт взыскания?",
             "На балансе могут быть деньги, не подлежащие взысканию. При аресте "
             "деньги только блокируются, списаний не будет.",
             "ВОПРОС: Почему деньги не списываются?\nОТВЕТ: При аресте деньги только блокируются.",
         )
-        right_article = DEBIT_RECORD
 
         selection = select(
-            "почему списали деньги", "bank_support", [wrong_article, right_article]
+            "почему списали деньги", "bank_support", [negative_article, DEBIT_RECORD]
         )
 
-        self.assertIsNone(selection, "близкие статьи должны приводить к отказу")
+        self.assertIsNotNone(selection)
+        self.assertIn("Почему списали деньги", selection.reason)
+        self.assertNotIn("не списываются", selection.reason)
+
+    def test_two_equally_plausible_articles_are_refused(self):
+        """Если статьи неотличимы по словам — отказ, а не монетка."""
+        first = (
+            "Почему списали деньги?",
+            "Банк обязан списать деньги по документу.",
+            "ВОПРОС: Почему списали деньги?\nОТВЕТ: Банк обязан списать деньги.",
+        )
+        second = (
+            "Почему списали деньги",
+            "Банк обязан списать деньги по документу пристава.",
+            "ВОПРОС: Почему списали деньги\nОТВЕТ: Банк обязан списать по документу пристава.",
+        )
+
+        selection = select(
+            "почему списали деньги", "bank_support", [first, second]
+        )
+
+        self.assertIsNone(selection, "неотличимые статьи должны приводить к отказу")
 
     def test_no_records_means_no_selection(self):
         self.assertIsNone(select("какие документы прислать", "bank_support", []))
@@ -167,10 +187,14 @@ class Refusals(unittest.TestCase):
 
 
 class PizzaSelection(unittest.TestCase):
+    SHARP = (
+        "Какие у вас есть острые пиццы?",
+        "Самая острая — «Диабло» (бекон, пепперони, острый перец, соус спайси).",
+        "ВОПРОС: Какие у вас есть острые пиццы?\nОТВЕТ: Самая острая — «Диабло».",
+    )
+
     def test_pizza_is_taken_from_the_article(self):
-        selection = select(
-            "какую пиццу посоветуешь", "pizza_guest", [PIZZA_RECORD]
-        )
+        selection = select("какую пиццу посоветуешь", "pizza_guest", [PIZZA_RECORD])
 
         self.assertIsNotNone(selection)
         self.assertEqual(selection.template_id, "pizza_offer")
@@ -178,7 +202,7 @@ class PizzaSelection(unittest.TestCase):
 
     def test_pizza_named_in_question_wins(self):
         selection = select(
-            "какую пиццу посоветуешь, хочу диабло", "pizza_guest", [PIZZA_RECORD]
+            "какую пиццу посоветуешь, хочу диабло", "pizza_guest", [self.SHARP]
         )
 
         self.assertIsNotNone(selection)

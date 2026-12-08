@@ -12,6 +12,7 @@ from kb import (  # noqa: E402
     MODE_DOMAINS,
     domain_for_mode,
     load_chunks,
+    parse_coverage,
     split_blocks,
     split_sections,
 )
@@ -130,6 +131,31 @@ class RealKnowledgeBase(unittest.TestCase):
 
     def test_missing_file_returns_empty(self):
         self.assertEqual(load_chunks(str(ROOT / "нет-такого-файла.txt")), [])
+
+
+class ParseCoverage(unittest.TestCase):
+    """Смена формата не должна проходить незамеченной."""
+
+    def test_real_base_is_fully_parsed(self):
+        parsed, unparsed = parse_coverage(load_chunks(str(KB_PATH)))
+
+        self.assertGreater(parsed, 0)
+        self.assertEqual(unparsed, 0, "в базе есть куски без пары ВОПРОС/ОТВЕТ")
+
+    def test_changed_format_is_counted_as_unparsed(self):
+        items = [
+            ("bank", "ВОПРОС: Почему арест?\nОТВЕТ: Ограничения ставит ФССП."),
+            ("bank", "Q: Почему арест?\nA: Ограничения ставит ФССП."),
+        ]
+
+        parsed, unparsed = parse_coverage(items)
+
+        self.assertEqual((parsed, unparsed), (1, 1))
+
+    def test_answer_without_question_is_unparsed(self):
+        items = [("bank", "ОТВЕТ: просто ответ без вопроса")]
+
+        self.assertEqual(parse_coverage(items), (0, 1))
 
 
 if __name__ == "__main__":

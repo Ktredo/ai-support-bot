@@ -11,13 +11,24 @@
 модель.
 """
 from dataclasses import dataclass
+import re
 
-from triage import PREFIX, content_words
+from triage import PREFIX, STOPWORDS
 
 # Порог выбран по замороженному корпусу (см. eval_fastpath.py --sweep).
 MIN_SCORE = 0.62
 MIN_MARGIN = 0.12
 MAX_CANDIDATES = 5
+
+# Отрицание — значимое слово при сравнении вопросов, хотя для оценки
+# «сохранил ли триаж смысл» это шум. «Почему списали» и «почему НЕ списали» —
+# разные вопросы, и путать их нельзя.
+NEGATIONS = frozenset({"не", "нет", "нельзя", "ни", "без"})
+NEGATION_STEMS = frozenset(word[:PREFIX] for word in NEGATIONS)
+
+# Статья с отрицанием отвечает на другой вопрос. Штраф, а не запрет: бывает,
+# что отрицание есть с обеих сторон, и тогда оно не должно мешать.
+POLARITY_PENALTY = 0.7
 
 
 @dataclass(frozen=True)
@@ -41,16 +52,36 @@ class Decision:
 
 
 def stems(text: str) -> set[str]:
-    """Значимые слова в виде грубых основ (общий стеммер с триажем)."""
-    return {word[:PREFIX] for word in content_words(text)}
+    """Значимые слова в виде грубых основ (общий стеммер с триажем).
+
+    Отрицания сохраняются отдельными основами: иначе «списали» и «не списали»
+    становятся одним и тем же вопросом.
+    """
+    words = re.findall(r"\w+", (text or "").lower())
+    return {
+        word[:PREFIX]
+        for word in words
+        if (len(word) > 1 and word not in STOPWORDS) or word in NEGATIONS
+    }
 
 
 def dice(left: str, right: str) -> float:
-    """Коэффициент Дайса по основам слов: 1.0 — те же слова."""
+    """Коэффициент Дайса по основам слов: 1.0 — те же слова.
+
+    При несовпадении полярности («списали» против «не списали») счет
+    штрафуется: это разные вопросы, хоть слова и похожие.
+    """
     left_stems, right_stems = stems(left), stems(right)
     if not left_stems or not right_stems:
         return 0.0
-    return 2 * len(left_stems & right_stems) / (len(left_stems) + len(right_stems))
+
+    score = 2 * len(left_stems & right_stems) / (len(left_stems) + len(right_stems))
+
+    left_negative = bool(left_stems & NEGATION_STEMS)
+    right_negative = bool(right_stems & NEGATION_STEMS)
+    if left_negative != right_negative:
+        score *= POLARITY_PENALTY
+    return score
 
 
 def rank(question: str, items, limit: int = MAX_CANDIDATES) -> list[Candidate]:
