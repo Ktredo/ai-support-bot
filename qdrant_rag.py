@@ -1,12 +1,13 @@
 # qdrant_rag.py
-import os
-import re
 import logging
+import re
+
 from qdrant_client import QdrantClient
 from qdrant_client.http import models
 from sentence_transformers import SentenceTransformer
 from rank_bm25 import BM25Okapi
 
+import kb
 from index_meta import (
     META_VERSION,
     chunks_fingerprint,
@@ -33,7 +34,9 @@ class QdrantRAGEngine:
 
         self.client = QdrantClient(path=db_path)
 
-        self.chunks = []
+        self.items: list[tuple[str, str]] = []
+        self.chunks: list[str] = []
+        self.domains: list[str] = []
         self.bm25 = None
 
         self._init_collection()
@@ -51,43 +54,21 @@ class QdrantRAGEngine:
                 vectors_config=models.VectorParams(size=VECTOR_SIZE, distance=models.Distance.COSINE)
             )
 
-    def _load_chunks(self):
-        if not os.path.exists(self.txt_path):
-            logger.error(f"Файл {self.txt_path} не найден!")
-            return []
-        with open(self.txt_path, "r", encoding="utf-8") as f:
-            text = f.read()
+    def _load_chunks(self) -> list[tuple[str, str]]:
+        items = kb.load_chunks(self.txt_path)
+        if not items:
+            logger.error(f"База знаний пуста или файл {self.txt_path} не найден!")
 
-        # Разделяем текст на блоки по пустым строкам (двойной перенос)
-        # Это идеально работает и для "ВОПРОС-ОТВЕТ", и для обычных фактов
-        blocks = re.split(r'\n\s*\n', text)
-
-        chunks = []
-        for block in blocks:
-            block = block.strip()
-            if not block or len(block) < 50:
-                continue
-
-            # Если блок получился слишком огромным (например, сплошной текст без абзацев)
-            # То режем его по предложениям
-            if len(block) > 1000:
-                sentences = re.split(r'(?<=[.!?]) +', block)
-                current_chunk = ""
-                for sentence in sentences:
-                    if len(current_chunk) + len(sentence) < 800:
-                        current_chunk += sentence + " "
-                    else:
-                        if len(current_chunk.strip()) > 50:
-                            chunks.append(current_chunk.strip())
-                        current_chunk = sentence + " "
-                if len(current_chunk.strip()) > 50:
-                    chunks.append(current_chunk.strip())
-            else:
-                # Если блок нормального размера (один вопрос-ответ или один факт) — берем целиком
-                chunks.append(block)
-
-        logger.info(f"Нарезано {len(chunks)} кусков (Q&A и факты).")
-        return chunks
+        by_domain: dict[str, int] = {}
+        for domain, _ in items:
+            by_domain[domain] = by_domain.get(domain, 0) + 1
+        if by_domain:
+            logger.info(
+                "Нарезано %s кусков: %s",
+                len(items),
+                ", ".join(f"{d}={n}" for d, n in sorted(by_domain.items())),
+            )
+        return items
 
     def _recreate_collection(self):
         if self._collection_exists():
@@ -95,13 +76,15 @@ class QdrantRAGEngine:
         self._init_collection()
 
     def _index_data(self):
-        self.chunks = self._load_chunks()
+        self.items = self._load_chunks()
+        self.chunks = [text for _, text in self.items]
+        self.domains = [domain for domain, _ in self.items]
 
         if not self.chunks:
             logger.warning("База знаний пуста — индексировать нечего.")
             return
 
-        fingerprint = chunks_fingerprint(self.chunks, EMBEDDING_MODEL, VECTOR_SIZE)
+        fingerprint = chunks_fingerprint(self.items, EMBEDDING_MODEL, VECTOR_SIZE)
         points_count = self.client.count(collection_name=self.collection_name).count
         reindex, reason = needs_reindex(
             read_meta(self.db_path), fingerprint, points_count, len(self.chunks)
@@ -116,11 +99,12 @@ class QdrantRAGEngine:
 
         points = [
             models.PointStruct(
-                id=point_id(chunk),
-                vector=self.embedder.encode(chunk).tolist(),
-                payload={"text": chunk},
+                # Домен входит в id: одинаковый текст в разных разделах — разные точки.
+                id=point_id(f"{domain}\x1f{text}"),
+                vector=self.embedder.encode(text).tolist(),
+                payload={"text": text, "domain": domain},
             )
-            for chunk in self.chunks
+            for domain, text in self.items
         ]
         self.client.upsert(collection_name=self.collection_name, points=points)
 
@@ -129,6 +113,7 @@ class QdrantRAGEngine:
             "model": EMBEDDING_MODEL,
             "vector_size": VECTOR_SIZE,
             "chunks": len(self.chunks),
+            "domains": sorted(set(self.domains)),
             "fingerprint": fingerprint,
         })
         logger.info(f"Индекс пересобран: {len(points)} векторов.")
@@ -138,29 +123,48 @@ class QdrantRAGEngine:
         if not self.chunks:
             return
         logger.info("Инициализация BM25 (точный поиск по словам)...")
-        # УЛУЧШЕНИЕ: Извлекаем только буквы и цифры (без знаков препинания)
+        # Извлекаем только буквы и цифры (без знаков препинания)
         tokenized_corpus = [re.findall(r'\w+', doc.lower()) for doc in self.chunks]
         self.bm25 = BM25Okapi(tokenized_corpus)
 
-    def get_context(self, question: str) -> str:
+    def _domain_filter(self, domain: str | None):
+        """Фильтр Qdrant: свой домен плюс общие факты."""
+        if not domain:
+            return None
+        return models.Filter(
+            must=[
+                models.FieldCondition(
+                    key="domain",
+                    match=models.MatchAny(any=[domain, kb.COMMON_DOMAIN]),
+                )
+            ]
+        )
+
+    def get_context(self, question: str, mode: str | None = None) -> str:
         if not self.chunks:
             return "База знаний пуста."
 
-        # 1. Векторный поиск (Qdrant)
+        domain = kb.domain_for_mode(mode)
+        allowed = None if not domain else {domain, kb.COMMON_DOMAIN}
+
+        # 1. Векторный поиск (Qdrant) с фильтром по домену режима
         q_emb = self.embedder.encode(question).tolist()
         qdrant_hits = self.client.query_points(
             collection_name=self.collection_name,
             query=q_emb,
-            limit=10
+            limit=10,
+            query_filter=self._domain_filter(domain),
         ).points
         qdrant_texts = [hit.payload["text"] for hit in qdrant_hits]
 
-        # 2. Лексический поиск (BM25)
-        # УЛУЧШЕНИЕ: Очищаем вопрос от знаков препинания
+        # 2. Лексический поиск (BM25) по тем же доменам
         tokenized_query = re.findall(r'\w+', question.lower())
         bm25_scores = self.bm25.get_scores(tokenized_query)
 
-        top_bm25_indices = sorted(range(len(bm25_scores)), key=lambda i: bm25_scores[i], reverse=True)[:10]
+        order = sorted(range(len(bm25_scores)), key=lambda i: bm25_scores[i], reverse=True)
+        if allowed is not None:
+            order = [i for i in order if self.domains[i] in allowed]
+        top_bm25_indices = order[:10]
         bm25_texts = [self.chunks[i] for i in top_bm25_indices]
 
         # 3. Reciprocal Rank Fusion (RRF)

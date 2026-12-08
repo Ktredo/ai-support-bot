@@ -86,7 +86,7 @@ CRM: {account_info}
         search_query = search_query_match.group(1).strip() if search_query_match else client_question
 
         logger.info(f"Поисковый запрос: {search_query}")
-        context_text = self.rag.get_context(search_query)
+        context_text = self.rag.get_context(search_query, mode)
 
         # 2. Генерация
         logger.info("Генерация ответа...")

@@ -120,7 +120,7 @@ class FakeRag:
     def __init__(self, context: str = CONTEXT):
         self.context = context
 
-    def get_context(self, question: str) -> str:
+    def get_context(self, question: str, mode: str | None = None) -> str:
         return self.context
 
 

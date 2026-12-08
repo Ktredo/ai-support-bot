@@ -77,7 +77,7 @@ if __name__ == "__main__":
         query, final_answer, _note = system.process_query(f"eval_{i}", EVAL_MODE, q)
 
         # Контекст нужен только судье. Берем его тем же поиском, что и пайплайн.
-        context = system.rag.get_context(query)
+        context = system.rag.get_context(query, EVAL_MODE)
 
         eval_logger.info(f"[Поисковый запрос]: {query}")
         eval_logger.info(f"[Финальный ответ]: {final_answer}")

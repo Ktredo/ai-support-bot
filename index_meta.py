@@ -11,17 +11,24 @@ import json
 import uuid
 from pathlib import Path
 
-META_VERSION = 1
+META_VERSION = 2
 META_FILENAME = "index_meta.json"
 
 
-def chunks_fingerprint(chunks, model: str, vector_size: int, version: int = META_VERSION) -> str:
-    """Отпечаток набора чанков и модели, которой они векторизованы."""
+def chunks_fingerprint(items, model: str, vector_size: int, version: int = META_VERSION) -> str:
+    """Отпечаток набора чанков и модели, которой они векторизованы.
+
+    items — пары (домен, текст). Домен входит в отпечаток: если кусок перенесли
+    в другой раздел, индекс тоже надо пересобрать.
+    """
+    items = list(items)
     digest = hashlib.sha256()
-    digest.update(f"{version}|{model}|{vector_size}|{len(chunks)}".encode("utf-8"))
-    for chunk in chunks:
+    digest.update(f"{version}|{model}|{vector_size}|{len(items)}".encode("utf-8"))
+    for domain, text in items:
         digest.update(b"\x00")
-        digest.update(chunk.encode("utf-8"))
+        digest.update(domain.encode("utf-8"))
+        digest.update(b"\x1f")
+        digest.update(text.encode("utf-8"))
     return digest.hexdigest()
 
 

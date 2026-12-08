@@ -26,7 +26,7 @@ from index_meta import (  # noqa: E402
 
 MODEL = "intfloat/multilingual-e5-small"
 SIZE = 384
-CHUNKS = ["первый факт про арест", "второй факт про взыскание"]
+CHUNKS = [("bank", "первый факт про арест"), ("bank", "второй факт про взыскание")]
 
 
 @contextlib.contextmanager
@@ -72,7 +72,7 @@ class Fingerprint(unittest.TestCase):
         )
 
     def test_changed_chunk_changes_fingerprint(self):
-        changed = [CHUNKS[0], "совсем другой факт"]
+        changed = [CHUNKS[0], ("bank", "совсем другой факт")]
         self.assertNotEqual(
             chunks_fingerprint(CHUNKS, MODEL, SIZE),
             chunks_fingerprint(changed, MODEL, SIZE),
@@ -93,7 +93,15 @@ class Fingerprint(unittest.TestCase):
     def test_added_chunk_changes_fingerprint(self):
         self.assertNotEqual(
             chunks_fingerprint(CHUNKS, MODEL, SIZE),
-            chunks_fingerprint(CHUNKS + ["третий"], MODEL, SIZE),
+            chunks_fingerprint(CHUNKS + [("bank", "третий")], MODEL, SIZE),
+        )
+
+    def test_domain_is_part_of_fingerprint(self):
+        """Перенос куска в другой раздел тоже требует пересборки индекса."""
+        moved = [("pizza", "первый факт про арест"), CHUNKS[1]]
+        self.assertNotEqual(
+            chunks_fingerprint(CHUNKS, MODEL, SIZE),
+            chunks_fingerprint(moved, MODEL, SIZE),
         )
 
 
@@ -137,7 +145,7 @@ class ReindexDecision(unittest.TestCase):
         self.assertIn("актуален", reason)
 
     def test_edited_knowledge_base_forces_reindex(self):
-        new_fingerprint = chunks_fingerprint(CHUNKS + ["новый факт"], MODEL, SIZE)
+        new_fingerprint = chunks_fingerprint(CHUNKS + [("bank", "новый факт")], MODEL, SIZE)
         need, reason = needs_reindex(self.meta, new_fingerprint, len(CHUNKS), len(CHUNKS) + 1)
 
         self.assertTrue(need)
