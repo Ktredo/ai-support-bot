@@ -2,7 +2,8 @@ services:
   ollama:
     image: ollama/ollama:latest
     ports:
-      - "11434:11434"
+      # Только локально: иначе модель доступна всей сети, в которой вы сидите.
+      - "127.0.0.1:11434:11434"
     volumes:
       - ollama_data:/root/.ollama
 
@@ -17,8 +18,12 @@ services:
       # а не по 127.0.0.1 (это был бы сам контейнер с ботом).
       OLLAMA_URL: http://ollama:11434/api/generate
       LOCAL_OLLAMA_URL: http://ollama:11434/api/generate
+      # Токен берется из .env. Если он пуст, авторизация выключена —
+      # в контейнере это допустимо только на локальной машине.
+      API_TOKEN: ${API_TOKEN:-}
     ports:
-      - "8000:8000"
+      # Наружу не отдаем: API открыт только для localhost.
+      - "127.0.0.1:8000:8000"
     volumes:
       # Код читает только knowledge_base.txt; каталог pdfs/ и knowledge_base/
       # пайплайном не используются, поэтому и монтировать их незачем.
