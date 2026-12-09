@@ -13,11 +13,12 @@ from kb import (  # noqa: E402
     domain_for_mode,
     load_chunks,
     parse_coverage,
+    resolve_path,
     split_blocks,
     split_sections,
 )
 
-KB_PATH = ROOT / "knowledge_base.txt"
+KB_PATH = ROOT / resolve_path()
 
 
 class ModeToDomain(unittest.TestCase):

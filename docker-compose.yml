@@ -25,9 +25,9 @@ services:
       # Наружу не отдаем: API открыт только для localhost.
       - "127.0.0.1:8000:8000"
     volumes:
-      # Код читает только knowledge_base.txt; каталог pdfs/ и knowledge_base/
-      # пайплайном не используются, поэтому и монтировать их незачем.
-      - ./knowledge_base.txt:/app/knowledge_base.txt:ro
+      # В репозитории лежит демонстрационная база. Свою можно положить рядом
+      # как knowledge_base.txt — код выберет её сам, если она есть.
+      - ./knowledge_base_demo.txt:/app/knowledge_base_demo.txt:ro
       - ./qdrant_db:/app/qdrant_db
 
 volumes:

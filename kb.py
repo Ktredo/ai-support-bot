@@ -26,6 +26,22 @@ MIN_CHUNK_LEN = 50
 MAX_BLOCK_LEN = 1000
 MAX_CHUNK_LEN = 800
 
+# Какая база грузится. Боевая база в репозиторий не попадает: в публичной
+# версии лежит демонстрационная, а свою можно подсунуть переменной окружения.
+KB_ENV = "KB_PATH"
+DEFAULT_KB = "knowledge_base.txt"
+DEMO_KB = "knowledge_base_demo.txt"
+
+
+def resolve_path(default: str = DEFAULT_KB, demo: str = DEMO_KB) -> str:
+    """Путь к базе: переменная окружения, затем локальная, затем демо."""
+    from_env = os.getenv(KB_ENV)
+    if from_env:
+        return from_env
+    if os.path.exists(default):
+        return default
+    return demo
+
 
 def domain_for_mode(mode: str | None) -> str | None:
     """Домен, по которому фильтровать поиск для этого режима."""

@@ -25,7 +25,7 @@ sys.path.insert(0, str(ROOT))
 import kb  # noqa: E402
 import resolve  # noqa: E402
 
-KB_PATH = ROOT / "knowledge_base.txt"
+KB_PATH = ROOT / kb.resolve_path()
 CORPUS_PATH = ROOT / "conformance" / "fastpath.json"
 
 

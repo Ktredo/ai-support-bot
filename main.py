@@ -5,6 +5,7 @@ import time
 import logging
 import requests
 from dotenv import load_dotenv
+import kb
 from qdrant_rag import QdrantRAGEngine
 from auditor import FactAuditor
 import prompts
@@ -28,7 +29,7 @@ MODEL_NAME = os.getenv("MODEL_NAME")
 
 class SupportSystem:
     def __init__(self):
-        kb_path = os.path.abspath("knowledge_base.txt")
+        kb_path = os.path.abspath(kb.resolve_path())
         self.rag = QdrantRAGEngine(kb_path)
         self.sessions = TTLCache(maxsize=1000, ttl=300)
 

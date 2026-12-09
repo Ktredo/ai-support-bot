@@ -27,7 +27,7 @@ def load_corpus(path: Path) -> dict:
 
 def questions_by_mode() -> dict[str, set[str]]:
     by_mode: dict[str, set[str]] = {}
-    for domain, text in kb.load_chunks(str(ROOT / "knowledge_base.txt")):
+    for domain, text in kb.load_chunks(str(ROOT / kb.resolve_path())):
         qa = kb.parse_qa(text)
         if not qa:
             continue

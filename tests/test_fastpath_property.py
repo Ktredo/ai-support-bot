@@ -44,7 +44,7 @@ NEGATION_PAIRS = [
 
 def load_items():
     items = {"bank": [], "pizza": []}
-    for domain, text in kb.load_chunks(str(ROOT / "knowledge_base.txt")):
+    for domain, text in kb.load_chunks(str(ROOT / kb.resolve_path())):
         qa = kb.parse_qa(text)
         if qa and domain in items:
             items[domain].append(qa)
