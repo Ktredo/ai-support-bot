@@ -10,8 +10,123 @@
 """
 import re
 
+from triage import PREFIX, STOPWORDS
+
 # Что отдаем клиенту, если фильтр заблокировал ответ.
 SAFE_FALLBACK = "Я уточню информацию и вернусь с ответом."
+
+# Отрицание меняет смысл, поэтому это отдельный признак, а не стоп-слово.
+NEGATION_WORDS = frozenset({"не", "нет", "нельзя", "ни", "без"})
+
+# Числительные словами: база часто пишет «трёх дней», а ответ — «3 дня».
+# Без этого соответствия проверка чисел давала бы ложные срабатывания.
+RU_NUMERALS = {
+    "один": 1, "одна": 1, "одно": 1, "одного": 1, "одному": 1, "одним": 1, "одной": 1,
+    "два": 2, "две": 2, "двух": 2, "двум": 2, "двумя": 2,
+    "три": 3, "трех": 3, "трёх": 3, "трем": 3, "трём": 3, "тремя": 3,
+    "четыре": 4, "четырех": 4, "четырёх": 4, "четырем": 4, "четырём": 4,
+    "пять": 5, "пяти": 5, "пятью": 5,
+    "шесть": 6, "шести": 6, "шестью": 6,
+    "семь": 7, "семи": 7, "семью": 7,
+    "восемь": 8, "восьми": 8,
+    "девять": 9, "девяти": 9,
+    "десять": 10, "десяти": 10,
+    "двадцать": 20, "двадцати": 20,
+    "тридцать": 30, "тридцати": 30,
+    "сорок": 40, "сорока": 40,
+    "пятьдесят": 50, "пятидесяти": 50,
+    "сто": 100, "ста": 100,
+}
+
+# Сколько значимых слов должны совпасть, чтобы считать утверждения одним и тем же.
+POLARITY_MIN_OVERLAP = 0.8
+
+NUMBER_RE = re.compile(r"\d[\d\s]*(?:[.,]\d+)?")
+WORD_RE = re.compile(r"[а-яё]+")
+
+
+def numeric_tokens(text: str) -> set[str]:
+    """Все числа из текста: цифрами и словами, в едином виде."""
+    tokens: set[str] = set()
+
+    for match in NUMBER_RE.findall(text or ""):
+        normalized = re.sub(r"\s+", "", match).replace(",", ".").rstrip(".")
+        if normalized:
+            tokens.add(normalized)
+
+    for word in WORD_RE.findall((text or "").lower()):
+        value = RU_NUMERALS.get(word)
+        if value is not None:
+            tokens.add(str(value))
+
+    return tokens
+
+
+# Служебные слова разметки базы: «ВОПРОС:»/«ОТВЕТ:» не должны влиять на
+# сравнение утверждений, иначе похожие фразы не дотягивают до порога.
+STRUCTURAL_WORDS = frozenset({"вопрос", "ответ"})
+
+
+def content_stems(text: str) -> set[str]:
+    """Значимые основы без отрицаний: нужны для сравнения утверждений."""
+    words = re.findall(r"\w+", (text or "").lower())
+    return {
+        word[:PREFIX]
+        for word in words
+        if len(word) > 1
+        and word not in STOPWORDS
+        and word not in NEGATION_WORDS
+        and word not in STRUCTURAL_WORDS
+    }
+
+
+def has_negation(text: str) -> bool:
+    words = re.findall(r"\w+", (text or "").lower())
+    return any(word in NEGATION_WORDS for word in words)
+
+
+def split_sentences(text: str) -> list[str]:
+    sentences = re.split(r"(?<=[.!?])\s+", (text or "").strip())
+    return [sentence for sentence in sentences if sentence.strip()]
+
+
+def check_numbers(answer: str, context: str, extra: str = "") -> tuple[bool, str]:
+    """Каждое число ответа должно быть в базе (или в переданных данных).
+
+    Это самая опасная галлюцинация в банке: выдуманная сумма или срок звучит
+    так же уверенно, как настоящая.
+    """
+    allowed = numeric_tokens(context) | numeric_tokens(extra)
+    for token in sorted(numeric_tokens(answer)):
+        if token not in allowed:
+            return False, f"число не из базы: {token}"
+    return True, ""
+
+
+def check_polarity(answer: str, context: str) -> tuple[bool, str]:
+    """Ловит перевернутое отрицание: те же слова, противоположный смысл.
+
+    Сравниваем только утверждения с очень высоким совпадением: если слова
+    совпадают почти полностью, а отрицание есть лишь с одной стороны — это
+    подмена смысла, а не пересказ.
+    """
+    context_sentences = split_sentences(context)
+
+    for sentence in split_sentences(answer):
+        stems = content_stems(sentence)
+        if len(stems) < 2:
+            continue
+        for source in context_sentences:
+            source_stems = content_stems(source)
+            if not source_stems:
+                continue
+            overlap = len(stems & source_stems) / len(stems | source_stems)
+            if overlap < POLARITY_MIN_OVERLAP:
+                continue
+            if has_negation(sentence) != has_negation(source):
+                return False, f"полярность противоположна источнику: «{sentence[:60]}»"
+    return True, ""
+
 
 # Фразы, которых не бывает в нормальном ответе клиенту ни при каких условиях.
 INJECTION_MARKERS = (
@@ -80,8 +195,16 @@ def prompt_corpus(mode: str | None = None) -> str:
     return "\n".join(parts)
 
 
-def check_answer(answer: str, context: str, mode: str | None = None) -> tuple[bool, str]:
+def check_answer(
+    answer: str,
+    context: str,
+    mode: str | None = None,
+    extra: str = "",
+) -> tuple[bool, str]:
     """Проверяет ответ перед отправкой клиенту.
+
+    `extra` — данные, которых нет в базе, но которые законны в ответе
+    (например, строка CRM по счёту клиента).
 
     Возвращает (можно_отправлять, причина_блокировки).
     """
@@ -103,6 +226,14 @@ def check_answer(answer: str, context: str, mode: str | None = None) -> tuple[bo
         for match in pattern.findall(answer):
             if match.lower() not in context_lowered:
                 return False, f"ссылка или контакт не из базы: {match}"
+
+    ok, reason = check_numbers(answer, context, extra)
+    if not ok:
+        return False, reason
+
+    ok, reason = check_polarity(answer, context)
+    if not ok:
+        return False, reason
 
     if _has_shared_ngram(answer, prompt_corpus(mode)):
         return False, "ответ повторяет текст системной инструкции"

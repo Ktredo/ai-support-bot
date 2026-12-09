@@ -211,7 +211,9 @@ CRM: {account_info}
             client_answer = self._truncate_client_answer(client_answer, mode)
 
         # 4. Выходной фильтр: второй барьер перед отправкой клиенту.
-        guard_ok, guard_reason = check_answer(client_answer, context_text, mode)
+        # account_info передаем как допустимый источник: суммы и сроки из CRM
+        # законны, даже если их нет в базе знаний.
+        guard_ok, guard_reason = check_answer(client_answer, context_text, mode, account_info)
         if not guard_ok:
             logger.warning(f"Выходной фильтр заблокировал ответ: {guard_reason}")
             client_answer = SAFE_FALLBACK
