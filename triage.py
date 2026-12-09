@@ -8,8 +8,14 @@
 
 Проверка детерминированная: сравниваем значимые слова вопроса и запроса.
 Если запрос сохранил слишком мало — ищем по исходному вопросу.
+
+Слова взвешены по редкости (IDF): потеря редкого слова «списали» опаснее, чем
+потеря частого «почему». Без весов модель может заменить главный глагол на
+противоположный, сохранив длину фразы, и проверка этого не заметит.
 """
+import math
 import re
+from collections import Counter
 
 # Служебные слова: не несут фактов и не должны влиять на оценку.
 STOPWORDS = frozenset("""
@@ -40,16 +46,83 @@ def content_words(text: str) -> set[str]:
     return {word for word in words if len(word) > 1 and word not in STOPWORDS}
 
 
-def retention(question: str, query: str) -> float:
-    """Доля значимых слов вопроса, сохранившихся в запросе (0..1)."""
-    question_words = content_words(question)
-    if not question_words:
+def stems(text: str) -> set[str]:
+    """Значимые слова в виде основ."""
+    return {word[:PREFIX] for word in content_words(text)}
+
+
+def build_idf(documents, floor: float = 1.0) -> dict[str, float]:
+    """Веса слов по редкости: чем реже основа встречается, тем она важнее.
+
+    Считается по корпусу (у нас — вопросы базы знаний). Пустой корпус даёт
+    пустой словарь, и тогда работает обычный, невзвешенный подсчёт.
+    """
+    documents = list(documents)
+    if not documents:
+        return {}
+
+    frequency: Counter = Counter()
+    for document in documents:
+        for stem in stems(document):
+            frequency[stem] += 1
+
+    total = len(documents)
+    return {
+        stem: math.log((total + 1) / (count + 1)) + floor
+        for stem, count in frequency.items()
+    }
+
+
+def retention(question: str, query: str, idf: dict[str, float] | None = None) -> float:
+    """Доля значимых слов вопроса, сохранившихся в запросе (0..1).
+
+    С idf каждое слово входит со своим весом: потеря редкого слова снижает
+    оценку сильнее, чем потеря частого.
+    """
+    question_stems = stems(question)
+    if not question_stems:
         # В вопросе нет фактов (одни служебные слова) — оценивать нечего.
         return 1.0
 
-    query_stems = {word[:PREFIX] for word in content_words(query)}
-    kept = sum(1 for word in question_words if word[:PREFIX] in query_stems)
-    return kept / len(question_words)
+    query_stems = stems(query)
+
+    if not idf:
+        return len(question_stems & query_stems) / len(question_stems)
+
+    default_weight = max(idf.values())
+    total = sum(idf.get(stem, default_weight) for stem in question_stems)
+    kept = sum(
+        idf.get(stem, default_weight)
+        for stem in (question_stems & query_stems)
+    )
+    return kept / total if total else 1.0
+
+
+def word_swap(question: str, query: str) -> str:
+    """Ищет подмену: слова вопроса потеряны, а вместо них появились новые.
+
+    Сжатие только выбрасывает слова — это нормально. Если же запрос что-то
+    выбросил и что-то добавил, он не сжимает, а заменяет. Именно так выглядит
+    «Почему списали зарплату» → «Почему я получила зарплату»: длина та же,
+    смысл противоположный.
+
+    Правило намеренно строгое: часть полезных переформулировок оно тоже
+    отклонит. Откат к исходному вопросу безопаснее неверного поиска.
+
+    Возвращает описание проблемы или пустую строку.
+    """
+    question_stems = stems(question)
+    query_stems = stems(query)
+
+    lost = question_stems - query_stems
+    added = query_stems - question_stems
+
+    if lost and added:
+        return (
+            f"потеряно: {', '.join(sorted(lost))}; "
+            f"добавлено: {', '.join(sorted(added))}"
+        )
+    return ""
 
 
 def check_rewrite(
@@ -57,15 +130,20 @@ def check_rewrite(
     query: str,
     mode: str | None = None,
     min_retention: float = MIN_RETENTION,
+    idf: dict[str, float] | None = None,
 ) -> tuple[bool, float]:
     """Можно ли доверять переформулировке.
 
     Возвращает (доверяем, доля сохранённых слов).
     """
-    score = retention(question, query)
+    score = retention(question, query, idf)
 
     if mode in UNVALIDATED_MODES:
         return True, score
     if not (query or "").strip():
         return False, score
-    return score >= min_retention, score
+    if score < min_retention:
+        return False, score
+    if word_swap(question, query):
+        return False, score
+    return True, score

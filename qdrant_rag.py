@@ -168,6 +168,10 @@ class QdrantRAGEngine:
                 records.append((qa[0], qa[1], text))
         return records
 
+    def question_texts(self) -> list[str]:
+        """Вопросы базы: нужны как корпус для весов слов в триаже."""
+        return [qa[0] for qa in (kb.parse_qa(text) for _, text in self.items) if qa]
+
     def _domain_filter(self, domain: str | None):
         """Фильтр Qdrant: свой домен плюс общие факты."""
         if not domain:

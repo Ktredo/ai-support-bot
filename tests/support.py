@@ -112,6 +112,9 @@ class FakeRag:
             for question, answer in self.qa
         ]
 
+    def question_texts(self) -> list[str]:
+        return [question for question, _ in self.qa]
+
 
 class NarrowAuditor:
     """Аудитор, работающий по узкому чек-листу из prompts.AUDITOR_PROMPT.

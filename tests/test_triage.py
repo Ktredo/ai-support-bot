@@ -14,9 +14,12 @@ if str(ROOT) not in sys.path:
 from triage import (  # noqa: E402
     MIN_RETENTION,
     UNVALIDATED_MODES,
+    build_idf,
     check_rewrite,
     content_words,
     retention,
+    stems,
+    word_swap,
 )
 from tests.support import make_system  # noqa: E402
 
@@ -73,32 +76,42 @@ class RewriteCheck(unittest.TestCase):
         self.assertLess(kept, MIN_RETENTION)
 
     def test_emotional_noise_lowers_retention(self):
-        """Шумовые слова («ало», ругательства) тоже считаются значимыми.
-
-        Проверка от этого консервативнее: длинное эмоциональное сообщение чаще
-        откатывается к исходному вопросу. Это осознанный выбор — потерять
-        переформулировку дешевле, чем уехать не туда.
-        """
+        """Шумовые слова («ало», ругательства) тоже считаются значимыми."""
         rewrite = "как вернуть списанные деньги с зарплаты"
 
-        clean, _ = check_rewrite(
-            "Почему у меня списали всю зарплату?", rewrite, "bank_support"
+        clean = retention("Почему у меня списали всю зарплату?", rewrite)
+        noisy = retention("АЛО ЕБЛАНЫ, ПОЧЕМУ У МЕНЯ СПИСАЛИ ВСЮ ЗАРПЛАТУ?", rewrite)
+
+        self.assertLess(noisy, clean)
+
+    def test_synonym_compression_now_falls_back(self):
+        """Правило подмены строже: «сколько/ждать» → «сроки» — это замена.
+
+        Цена честная: полезная переформулировка откатывается к исходному
+        вопросу. Откат безопасен, неверный поиск — нет.
+        """
+        trusted, kept = check_rewrite(
+            "Сколько ждать снятия ареста от ФНС?", "сроки снятия ареста фнс", "bank_support"
         )
-        noisy, _ = check_rewrite(
-            "АЛО ЕБЛАНЫ, ПОЧЕМУ У МЕНЯ СПИСАЛИ ВСЮ ЗАРПЛАТУ?", rewrite, "bank_support"
-        )
 
-        self.assertTrue(clean, "корректная переформулировка без шума должна проходить")
-        self.assertFalse(noisy, "с эмоциональным шумом — откат к исходному вопросу")
+        self.assertFalse(trusted)
+        self.assertGreaterEqual(kept, MIN_RETENTION)
 
-    def test_faithful_bank_rewrite_is_accepted(self):
-        question = "Сколько ждать снятия ареста от ФНС?"
-        query = "сроки снятия ареста фнс"
+    def test_pure_compression_is_accepted(self):
+        question = "Почему в Ozon Банке арест, а в других нет?"
+        query = "арест в других банках"
 
-        trusted, kept = check_rewrite(question, query, "bank_support")
+        trusted, _ = check_rewrite(question, query, "bank_support")
+
+        self.assertTrue(trusted, "запрос только выбрасывает слова — это допустимо")
+
+    def test_adding_clarification_without_loss_is_accepted(self):
+        question = "Почему списали деньги"
+        query = "почему списали деньги со счёта"
+
+        trusted, _ = check_rewrite(question, query, "bank_support")
 
         self.assertTrue(trusted)
-        self.assertGreaterEqual(kept, MIN_RETENTION)
 
     def test_pizza_expansion_is_not_validated(self):
         """В гостевом режиме переформулировка по эмоции — задуманное поведение."""
@@ -128,6 +141,57 @@ class RewriteCheck(unittest.TestCase):
         self.assertEqual(UNVALIDATED_MODES, {"pizza_guest", "pizza_delivery"})
 
 
+class Swaps(unittest.TestCase):
+    """Подмена слова — не сжатие, и её надо отличать."""
+
+    def test_verb_substitution_is_a_swap(self):
+        problem = word_swap("Почему списали зарплату?", "Почему я получила зарплату?")
+
+        self.assertIn("спис", problem)
+        self.assertIn("полу", problem)
+
+    def test_pure_compression_is_not_a_swap(self):
+        self.assertEqual(word_swap("Почему в Ozon Банке арест, а", "арест в банках"), "")
+
+    def test_pure_addition_is_not_a_swap(self):
+        self.assertEqual(word_swap("Почему арест?", "почему арест на счёте"), "")
+
+    def test_substitution_of_the_main_verb_is_rejected(self):
+        """Реальный случай с локальной модели: «списали» → «получила»."""
+        trusted, _ = check_rewrite(
+            "ПОЧЕМУ У МЕНЯ СПИСАЛИ ВСЮ ЗАРПЛАТУ?",
+            "Почему я получила всю зарплату?",
+            "bank_support",
+        )
+
+        self.assertFalse(trusted)
+
+
+class Idf(unittest.TestCase):
+    CORPUS = ["списали деньги", "списали деньги", "списали зарплату", "арест счёта"]
+
+    def test_rare_words_weigh_more(self):
+        idf = build_idf(self.CORPUS)
+
+        self.assertGreater(idf["арес"], idf["спис"])
+
+    def test_losing_a_rare_word_costs_more(self):
+        idf = build_idf(self.CORPUS)
+        question = "списали арест"
+
+        lost_rare = retention(question, "списали", idf)
+        lost_common = retention(question, "арест", idf)
+
+        self.assertLess(lost_rare, lost_common)
+
+    def test_empty_corpus_means_no_weighting(self):
+        self.assertEqual(build_idf([]), {})
+        self.assertAlmostEqual(retention("арест счёт", "арест"), 0.5)
+
+    def test_stems_are_four_letters(self):
+        self.assertEqual(stems("Почему арест?"), {"поче", "арес"})
+
+
 class PipelineUsesOriginalQuestion(unittest.TestCase):
     def test_bad_rewrite_falls_back_to_client_question(self):
         system = make_system(
@@ -144,14 +208,14 @@ class PipelineUsesOriginalQuestion(unittest.TestCase):
     def test_good_rewrite_is_used(self):
         system = make_system(
             answer=GROUNDED_ANSWER,
-            triage="ЗАПРОС: сроки снятия ареста фнс",
+            triage="ЗАПРОС: Сколько дней нужно ждать для снятия ареста от ФНС?",
         )
 
         search_query, _, _ = system.process_query(
             "u2", "bank_support", "Сколько ждать снятия ареста от ФНС?", "Нет данных"
         )
 
-        self.assertEqual(search_query, "сроки снятия ареста фнс")
+        self.assertEqual(search_query, "Сколько дней нужно ждать для снятия ареста от ФНС?")
 
     def test_retrieval_receives_the_search_query(self):
         """В поиск должен уйти именно тот запрос, который вернул пайплайн."""

@@ -11,7 +11,7 @@ import prompts
 import templates
 from selector import select
 from textutils import truncate_client_answer
-from triage import check_rewrite
+from triage import build_idf, check_rewrite, word_swap
 from resolve import decide, rank
 from injection import looks_like_injection
 from safety import SAFE_FALLBACK, check_answer
@@ -35,6 +35,10 @@ class SupportSystem:
         local_url = os.getenv("LOCAL_OLLAMA_URL", "http://127.0.0.1:11434/api/generate")
         auditor_model = os.getenv("AUDITOR_MODEL", "qwen2.5:7b")
         self.auditor = FactAuditor(local_url, auditor_model)
+
+        # Веса слов по редкости: триаж должен терять редкое слово дороже,
+        # чем частое. Корпус — вопросы самой базы.
+        self.idf = build_idf(self.rag.question_texts())
 
         # Кэш ответов первого хода: повторный вопрос не должен снова стоить
         # вызов модели. Выключается через ANSWER_CACHE=0.
@@ -180,11 +184,12 @@ CRM: {account_info}
         search_query = search_query_match.group(1).strip() if search_query_match else client_question
 
         # Триаж мог потерять суть вопроса — тогда ищем по исходной формулировке.
-        trusted, kept = check_rewrite(client_question, search_query, mode)
+        trusted, kept = check_rewrite(
+            client_question, search_query, mode, idf=getattr(self, "idf", None)
+        )
         if not trusted:
-            logger.warning(
-                f"Триаж потерял суть вопроса (сохранено {kept:.0%}) — ищем по исходному"
-            )
+            reason = word_swap(client_question, search_query) or f"сохранено {kept:.0%}"
+            logger.warning(f"Триаж исказил вопрос ({reason}) — ищем по исходному")
             search_query = client_question
 
         logger.info(f"Поисковый запрос: {search_query}")
