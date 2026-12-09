@@ -1,15 +1,30 @@
 # api.py
 import logging
+import os
+import time
+import uuid
 from contextlib import asynccontextmanager
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field, field_validator
 
+import auth
+import health
+import metrics
 import prompts
+import ratelimit
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s | %(levelname)s | %(message)s')
 logger = logging.getLogger("API")
+
+OLLAMA_URL = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434/api/generate")
+
+limiter = ratelimit.RateLimiter(
+    rate_per_second=float(os.getenv("RATE_LIMIT_PER_SEC", "2")),
+    burst=int(os.getenv("RATE_BURST", "10")),
+)
 
 # Глобальная ссылка на систему. Заполняется в lifespan (или подменяется в тестах).
 system: Any = None
@@ -24,6 +39,10 @@ def load_system() -> Any:
     from main import SupportSystem
 
     return SupportSystem()
+
+
+def ollama_alive() -> bool:
+    return health.tcp_check(OLLAMA_URL, timeout=0.3)
 
 
 @asynccontextmanager
@@ -45,6 +64,55 @@ app = FastAPI(
     version="1.0.0",
     lifespan=lifespan,
 )
+
+
+# --- Доступ ---
+def require_token(authorization: str | None = Header(default=None)) -> str:
+    """Проверяет токен, если он задан в API_TOKEN."""
+    ok, reason = auth.check_token(authorization, os.getenv("API_TOKEN", ""))
+    metrics.inc("support_auth_total", result="allowed" if ok else "denied")
+    if not ok:
+        raise HTTPException(
+            status_code=401,
+            detail="Требуется токен",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    return reason
+
+
+def rate_limit(request: Request) -> None:
+    """Не даёт одному клиенту выжить процесс."""
+    key = request.client.host if request.client else "unknown"
+    allowed, wait = limiter.allow(key)
+    if not allowed:
+        metrics.inc("support_ratelimit_total", result="denied")
+        raise HTTPException(
+            status_code=429,
+            detail="Слишком много запросов",
+            headers={"Retry-After": str(max(1, int(wait + 0.999)))},
+        )
+    metrics.inc("support_ratelimit_total", result="allowed")
+
+
+@app.middleware("http")
+async def observe_requests(request: Request, call_next):
+    """Request id, латентность и счётчики на каждый запрос."""
+    request_id = request.headers.get("x-request-id") or uuid.uuid4().hex[:12]
+    started = time.perf_counter()
+    try:
+        response = await call_next(request)
+    except Exception:
+        duration = time.perf_counter() - started
+        metrics.observe("support_request_duration_seconds", duration, endpoint=request.url.path)
+        metrics.inc("support_requests_total", endpoint=request.url.path, status="500")
+        raise
+
+    duration = time.perf_counter() - started
+    metrics.observe("support_request_duration_seconds", duration, endpoint=request.url.path)
+    metrics.inc("support_requests_total", endpoint=request.url.path, status=str(response.status_code))
+    response.headers["x-request-id"] = request_id
+    response.headers["x-response-time-ms"] = f"{duration * 1000:.1f}"
+    return response
 
 
 # --- Модели данных (Pydantic) ---
@@ -73,7 +141,7 @@ class ChatResponse(BaseModel):
 
 
 # --- Эндпоинты ---
-@app.post("/chat", response_model=ChatResponse)
+@app.post("/chat", response_model=ChatResponse, dependencies=[Depends(require_token), Depends(rate_limit)])
 def chat_endpoint(request: ChatRequest):
     """Основной эндпоинт для общения с ботом.
 
@@ -107,7 +175,27 @@ def modes():
     return {key: data["name"] for key, data in prompts.MODES.items()}
 
 
+@app.get("/metrics", dependencies=[Depends(require_token)])
+def metrics_endpoint():
+    """Метрики в текстовом формате Prometheus."""
+    return PlainTextResponse(metrics.render(), media_type=metrics.CONTENT_TYPE)
+
+
 @app.get("/health")
 def health_check():
-    """Проверка работоспособности сервера (для Docker/деплоя)."""
-    return {"status": "ok", "system_loaded": system is not None}
+    """Проверка зависимостей: без базы отвечать нечем, без модели — только быстрый путь."""
+    loaded = system is not None
+    checks = {
+        "knowledge_base": bool(loaded and getattr(system.rag, "chunks", None)),
+        "ollama": ollama_alive() if loaded else False,
+    }
+    status, code = health.status_from(checks)
+
+    return JSONResponse(
+        {
+            "status": status,
+            "system_loaded": loaded,
+            "checks": checks,
+        },
+        status_code=code,
+    )

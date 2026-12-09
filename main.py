@@ -15,7 +15,9 @@ from triage import check_rewrite
 from resolve import decide, rank
 from injection import looks_like_injection
 from safety import SAFE_FALLBACK, check_answer
+from cache import AnswerCache
 from cachetools import TTLCache
+import metrics
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s | %(levelname)s | %(message)s', datefmt='%Y-%m-%d %H:%M:%S')
 logger = logging.getLogger("Orchestrator")
@@ -33,6 +35,12 @@ class SupportSystem:
         local_url = os.getenv("LOCAL_OLLAMA_URL", "http://127.0.0.1:11434/api/generate")
         auditor_model = os.getenv("AUDITOR_MODEL", "qwen2.5:7b")
         self.auditor = FactAuditor(local_url, auditor_model)
+
+        # Кэш ответов первого хода: повторный вопрос не должен снова стоить
+        # вызов модели. Выключается через ANSWER_CACHE=0.
+        self.cache = None
+        if os.getenv("ANSWER_CACHE", "1") != "0":
+            self.cache = AnswerCache(ttl_seconds=float(os.getenv("ANSWER_CACHE_TTL", "3600")))
 
     def get_memory(self, user_id: str):
         if user_id not in self.sessions:
@@ -73,12 +81,23 @@ class SupportSystem:
         history_text = "\n".join(self.get_memory(user_id))
         if not history_text: history_text = "История пуста."
 
+        # 0. Кэш: повторный вопрос первого хода не должен снова стоить модель.
+        first_turn = not self.get_memory(user_id)
+        cache_key_value = self._cache_key(client_question, mode) if first_turn else None
+        if cache_key_value:
+            cached = self.cache.get(cache_key_value)
+            metrics.inc("support_cache_total", result="hit" if cached else "miss")
+            if cached:
+                logger.info("Ответ из кэша, модель не вызывалась")
+                return cached
+
         mode_data = prompts.MODES[mode]
 
         injection_suspected, injection_reason = looks_like_injection(client_question)
 
         # 0. Быстрый путь: вопрос совпал с вопросом из базы — модель не нужна.
         fast = decide(rank(client_question, self.rag.qa_items(mode)))
+        metrics.inc("support_fastpath_total", result="hit" if fast.matched else "miss")
         logger.info(
             f"fastpath={'hit' if fast.matched else 'miss'} mode={mode} "
             f"score={fast.score:.2f} margin={fast.margin:.2f}"
@@ -98,7 +117,10 @@ class SupportSystem:
                 )
                 if injection_suspected:
                     note += f" (в вопросе признаки инъекции: {injection_reason})"
-                return fast.question, fast.answer, note
+                result = (fast.question, fast.answer, note)
+                self._remember(cache_key_value, result)
+                return result
+            metrics.inc("support_fastpath_total", result="blocked")
             logger.warning(f"Быстрый путь заблокирован фильтром ({guard_reason}) — идем обычным путем")
 
         # 0.2. Шаблон по правилам: тоже без модели.
@@ -108,6 +130,7 @@ class SupportSystem:
                 selection.template_id, selection.slots, selection.context, mode
             )
             if rendered.ok:
+                metrics.inc("support_template_total", result="hit")
                 logger.info(f"template=hit id={rendered.template_id} mode={mode}")
                 self._add_to_memory(
                     user_id, "Клиент", client_question if not injection_suspected else "[сообщение заблокировано: признаки инъекции]"
@@ -119,11 +142,17 @@ class SupportSystem:
                 )
                 if injection_suspected:
                     note += f" (в вопросе признаки инъекции: {injection_reason})"
-                return client_question, rendered.text, note
+                result = (client_question, rendered.text, note)
+                self._remember(cache_key_value, result)
+                return result
+            metrics.inc("support_template_total", result="refused")
             logger.warning(f"Шаблон отклонен ({rendered.reason}) — идем обычным путем")
+        else:
+            metrics.inc("support_template_total", result="miss")
 
         # 0.1. Подозрение на инъекцию: генеративный путь запрещен целиком.
         if injection_suspected:
+            metrics.inc("support_injection_total")
             logger.warning(f"Похоже на инъекцию ({injection_reason}) — генерация отключена")
             # Сырой текст в историю не кладем: иначе он попадет в промпт
             # следующего хода и атака переживет свой ход.
@@ -215,6 +244,7 @@ CRM: {account_info}
         # законны, даже если их нет в базе знаний.
         guard_ok, guard_reason = check_answer(client_answer, context_text, mode, account_info)
         if not guard_ok:
+            metrics.inc("support_guard_total", result="blocked")
             logger.warning(f"Выходной фильтр заблокировал ответ: {guard_reason}")
             client_answer = SAFE_FALLBACK
 
@@ -233,7 +263,21 @@ CRM: {account_info}
         op_note = self._ask_llm(op_prompt, temperature=0.85).strip()
         op_note = op_note.replace("**", "").replace("*", "")
 
-        return search_query, client_answer, op_note
+        result = (search_query, client_answer, op_note)
+        self._remember(cache_key_value, result)
+        return result
+
+    def _cache_key(self, question: str, mode: str):
+        """Ключ кэша или None, если кэш выключен (в тестах его нет)."""
+        cache = getattr(self, "cache", None)
+        if cache is None:
+            return None
+        version = getattr(self.rag, "version", "noversion")
+        return cache.key(question, mode, version)
+
+    def _remember(self, key, result) -> None:
+        if key:
+            self.cache.put(key, result)
 
 
 if __name__ == "__main__":

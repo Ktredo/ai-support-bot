@@ -38,6 +38,9 @@ class QdrantRAGEngine:
         self.chunks: list[str] = []
         self.domains: list[str] = []
         self.bm25 = None
+        # Версия базы: входит в ключ кэша ответов, чтобы правка базы
+        # автоматически сбрасывала кэш.
+        self.version = "noversion"
 
         self._init_collection()
         self._index_data()
@@ -94,6 +97,7 @@ class QdrantRAGEngine:
             return
 
         fingerprint = chunks_fingerprint(self.items, EMBEDDING_MODEL, VECTOR_SIZE)
+        self.version = fingerprint
         points_count = self.client.count(collection_name=self.collection_name).count
         reindex, reason = needs_reindex(
             read_meta(self.db_path), fingerprint, points_count, len(self.chunks)

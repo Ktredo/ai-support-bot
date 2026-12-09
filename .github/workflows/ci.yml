@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # Лёгкий набор: без torch и sentence-transformers. Тесты подменяют
+      # тяжёлые зависимости заглушками, поэтому идут за секунды.
+      - name: Install test dependencies
+        run: pip install -r requirements-dev.txt
+
+      - name: Tests
+        run: pytest -q
+
+      # Гейты качества: харнесс возвращает 1, если быстрый путь ответил неверно.
+      - name: Fast path gates
+        run: |
+          python eval_fastpath.py
+          python eval_fastpath.py --self
+          python eval_fastpath.py --corpus conformance/fastpath_hard.json
+
+      - name: Traffic report smoke test
+        run: |
+          printf '%s\n' \
+            '2026-12-08 21:05:11 | INFO | fastpath=hit mode=bank_support score=0.83 margin=0.21' \
+            '2026-12-08 21:05:12 | INFO | template=hit id=documents mode=bank_support' \
+            | python eval_traffic.py -

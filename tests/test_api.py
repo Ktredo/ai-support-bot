@@ -1,9 +1,12 @@
 """Тесты API. Ollama и torch не нужны: SupportSystem подменяется фейком."""
+import types
+
 import pytest
 from fastapi.testclient import TestClient
 
 import api
 import prompts
+import ratelimit
 
 
 class FakeSystem:
@@ -12,6 +15,7 @@ class FakeSystem:
     def __init__(self, exc: Exception | None = None):
         self.calls = []
         self.exc = exc
+        self.rag = types.SimpleNamespace(chunks=["статья базы"])
 
     def process_query(self, user_id, mode, client_question, account_info):
         self.calls.append((user_id, mode, client_question, account_info))
@@ -21,9 +25,11 @@ class FakeSystem:
 
 
 @pytest.fixture(autouse=True)
-def reset_system():
-    """Глобальная ссылка на систему не должна протекать между тестами."""
+def reset_state(monkeypatch):
+    """Глобальное состояние API не должно протекать между тестами."""
     api.system = None
+    api.limiter = ratelimit.RateLimiter(rate_per_second=1000, burst=1000)
+    monkeypatch.delenv("API_TOKEN", raising=False)
     yield
     api.system = None
 
@@ -42,13 +48,37 @@ def fake_system():
     return fake
 
 
-def test_health_reports_system_not_loaded(client):
+# --- Health ---
+def test_health_is_down_without_system(client):
+    response = client.get("/health")
+
+    assert response.status_code == 503
+    assert response.json()["status"] == "down"
+    assert response.json()["system_loaded"] is False
+
+
+def test_health_is_degraded_without_model(client, monkeypatch):
+    api.system = FakeSystem()
+    monkeypatch.setattr(api, "ollama_alive", lambda: False)
+
     response = client.get("/health")
 
     assert response.status_code == 200
-    assert response.json() == {"status": "ok", "system_loaded": False}
+    assert response.json()["status"] == "degraded"
+    assert response.json()["checks"] == {"knowledge_base": True, "ollama": False}
 
 
+def test_health_is_ok_when_everything_is_up(client, monkeypatch):
+    api.system = FakeSystem()
+    monkeypatch.setattr(api, "ollama_alive", lambda: True)
+
+    response = client.get("/health")
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "ok"
+
+
+# --- Chat ---
 def test_chat_returns_503_before_startup(client):
     response = client.post("/chat", json={"client_question": "Почему списали деньги?"})
 
@@ -72,8 +102,6 @@ def test_chat_forwards_all_arguments_to_pipeline(client, fake_system):
         "client_answer": "ответ клиенту",
         "operator_note": "заметка оператору",
     }
-    # Главная проверка: аргументы доходят в правильном порядке
-    # (именно здесь раньше был TypeError -> 500).
     assert fake_system.calls == [
         ("client-42", "pizza_staff", "Почему арест?", "Долг 10 000 ₽")
     ]
@@ -96,9 +124,7 @@ def test_chat_rejects_unknown_mode(client, fake_system):
 
 
 def test_chat_rejects_empty_question(client, fake_system):
-    response = client.post("/chat", json={"client_question": ""})
-
-    assert response.status_code == 422
+    assert client.post("/chat", json={"client_question": ""}).status_code == 422
 
 
 def test_chat_hides_internal_errors(client, fake_system):
@@ -110,6 +136,73 @@ def test_chat_hides_internal_errors(client, fake_system):
     assert response.json() == {"detail": "Внутренняя ошибка сервера"}
 
 
+# --- Доступ ---
+def test_chat_requires_token_when_configured(client, fake_system, monkeypatch):
+    monkeypatch.setenv("API_TOKEN", "secret")
+
+    assert client.post("/chat", json={"client_question": "Вопрос"}).status_code == 401
+
+    response = client.post(
+        "/chat",
+        json={"client_question": "Вопрос"},
+        headers={"Authorization": "Bearer secret"},
+    )
+    assert response.status_code == 200
+
+
+def test_chat_rejects_wrong_token(client, fake_system, monkeypatch):
+    monkeypatch.setenv("API_TOKEN", "secret")
+
+    response = client.post(
+        "/chat",
+        json={"client_question": "Вопрос"},
+        headers={"Authorization": "Bearer nope"},
+    )
+
+    assert response.status_code == 401
+
+
+def test_rate_limit_returns_429(client, fake_system):
+    api.limiter = ratelimit.RateLimiter(rate_per_second=0.001, burst=1)
+
+    first = client.post("/chat", json={"client_question": "Вопрос"})
+    second = client.post("/chat", json={"client_question": "Вопрос"})
+
+    assert first.status_code == 200
+    assert second.status_code == 429
+    assert "Retry-After" in second.headers
+
+
+# --- Наблюдаемость ---
+def test_request_id_is_returned(client):
+    response = client.get("/health")
+
+    assert response.headers["x-request-id"]
+
+
+def test_request_id_is_echoed(client):
+    response = client.get("/health", headers={"x-request-id": "abc123"})
+
+    assert response.headers["x-request-id"] == "abc123"
+
+
+def test_response_time_header(client):
+    response = client.get("/health")
+
+    assert float(response.headers["x-response-time-ms"]) >= 0
+
+
+def test_metrics_endpoint(client):
+    client.get("/health")
+
+    response = client.get("/metrics")
+
+    assert response.status_code == 200
+    assert "support_requests_total" in response.text
+    assert 'endpoint="/health"' in response.text
+
+
+# --- Прочее ---
 def test_modes_endpoint_lists_all_modes(client):
     response = client.get("/modes")
 

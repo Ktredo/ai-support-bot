@@ -97,6 +97,7 @@ class FakeRag:
         self.context = context
         self.qa = list(qa or [])
         self.queries: list[tuple] = []
+        self.version = "test-version"
 
     def get_context(self, question: str, mode: str | None = None) -> str:
         self.queries.append((question, mode))
