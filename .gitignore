@@ -34,3 +34,5 @@ screenshots/
 .DS_Store
 .idea/
 .vscode/
+# Резюме: личные данные, в репозиторий не кладем
+resume/
