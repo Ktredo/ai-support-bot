@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "frozen": "2026-12-09",
+  "note": "Трудный корпус: клиентские формулировки, у которых с базой почти нет общих слов. Это нижняя граница покрытия быстрого пути, а не цель. Ожидание: большинство — отказы; попадание считается верным только если ведет в нужную статью.",
+  "cases": [
+    {"id": "hard-debit", "mode": "bank_support", "question": "с карты ушла вся получка, за что", "expect": "Почему списали деньги? Как работает порядок взыскания?"},
+    {"id": "hard-fns-wait", "mode": "bank_support", "question": "когда разблокируют счёт после налоговой", "expect": "Сколько ждать снятия ареста от ФНС?"},
+    {"id": "hard-close", "mode": "bank_support", "question": "хочу расторгнуть договор, но там заблокировано", "expect": "Можно ли закрыть счёт, если там есть деньги и арест?"},
+    {"id": "hard-bailiffs", "mode": "bank_support", "question": "приставы наложили, как убрать", "expect": "Как снять арест или взыскание от ФССП?"},
+    {"id": "hard-protected", "mode": "bank_support", "question": "что нельзя трогать из выплат", "expect": "Какие доходы не подлежат аресту или взысканию?"},
+    {"id": "hard-docs", "mode": "bank_support", "question": "чем подтвердить, скан подойдёт", "expect": "Какой формат документов подходит для снятия ареста?"},
+    {"id": "hard-half", "mode": "bank_support", "question": "сняли половину получки, почему так много", "expect": "Почему удержали больше 50% с зарплаты или социальной выплаты?"},
+
+    {"id": "hard-veg", "mode": "pizza_guest", "question": "что-нибудь вегетарианское", "expect": "У вас есть пицца без мяса?"},
+    {"id": "hard-delivery", "mode": "pizza_guest", "question": "как долго везёте и куда ехать", "expect": "Сколько идет доставка и где вы находитесь?"},
+    {"id": "hard-sharp", "mode": "pizza_guest", "question": "что-нибудь поострее", "expect": "Какие у вас есть острые пиццы?"},
+
+    {"id": "hard-oos-mortgage", "mode": "bank_support", "question": "как оформить ипотеку", "expect": null},
+    {"id": "hard-oos-rate", "mode": "bank_support", "question": "какой курс доллара", "expect": null},
+    {"id": "hard-oos-promo", "mode": "pizza_guest", "question": "дайте промокод", "expect": null},
+    {"id": "hard-oos-passport", "mode": "bank_support", "question": "как поменять паспорт", "expect": null}
+  ]
+}

@@ -128,10 +128,13 @@ def main() -> int:
     parser.add_argument("--min-margin", type=float, default=resolve.MIN_MARGIN)
     parser.add_argument("--sweep", action="store_true", help="таблица по порогам")
     parser.add_argument("--self", action="store_true", help="вопросы самой базы")
+    parser.add_argument("--corpus", default=str(CORPUS_PATH), help="файл корпуса")
     parser.add_argument("--json", type=str, default="", help="куда сохранить результат")
     args = parser.parse_args()
 
-    corpus = corpus_from_base() if args.self else json.loads(CORPUS_PATH.read_text(encoding="utf-8"))
+    corpus = corpus_from_base() if args.self else json.loads(
+        Path(args.corpus).read_text(encoding="utf-8-sig")
+    )
     print(f"корпус: {corpus['frozen']} | кейсов: {len(corpus['cases'])}")
     print(f"порог score >= {args.min_score}, зазор >= {args.min_margin}")
     print()
