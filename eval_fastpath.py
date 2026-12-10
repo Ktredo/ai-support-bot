@@ -16,6 +16,7 @@
 """
 import argparse
 import json
+import random
 import sys
 from pathlib import Path
 
@@ -88,7 +89,35 @@ def summarize(rows) -> dict:
         "coverage": counts["hit"] / answerable if answerable else 0.0,
         "precision": counts["hit"] / answered if answered else 1.0,
         "confidently_wrong": counts["wrong"],
+        # Метрология: число не существует без положительных строк.
+        # Ноль ошибок при нуле ответов — это не качество, а пустой арм.
+        "positives": {"answered": answered, "answerable": answerable},
+        "vacuity": {
+            "precision": answered == 0,
+            "coverage": answerable == 0,
+        },
     }
+
+
+def random_control(corpus, seed: int = 0) -> tuple[int, int]:
+    """Контроль: случайная статья базы вместо поиска.
+
+    Если быстрый путь не лучше случайного выбора, он ничего не измеряет.
+    Без контроля «100% покрытия» — число без знаменателя.
+    """
+    rng = random.Random(seed)
+    hit = answered = 0
+    for case in corpus["cases"]:
+        expect = case.get("expect")
+        if expect is None:
+            continue
+        questions = [question for question, _ in base_items(case["mode"])]
+        if not questions:
+            continue
+        answered += 1
+        if rng.choice(questions) == expect:
+            hit += 1
+    return hit, answered
 
 
 def sweep(rows_factory, thresholds) -> list[tuple[float, dict]]:
@@ -170,6 +199,24 @@ def main() -> int:
     print(f"молчит (нет ответа):{stats['refused_ok']}")
     print(f"покрытие:           {stats['coverage']:.0%} от вопросов, у которых ответ в базе есть")
     print(f"точность ответов:   {stats['precision']:.0%}")
+
+    positives = stats["positives"]
+    print(
+        f"положительных строк: ответов {positives['answered']}, "
+        f"вопросов с ответом {positives['answerable']}"
+    )
+
+    if stats["vacuity"]["precision"]:
+        print("ВАКУУМ: ответов ноль — «ошибок нет» здесь ничего не доказывает")
+    if stats["vacuity"]["coverage"]:
+        print("ВАКУУМ: вопросов с ответом ноль — покрытие не измерено")
+
+    control_hit, control_all = random_control(corpus)
+    baseline = control_hit / control_all if control_all else 0.0
+    print(
+        f"контроль (случайная статья): {control_hit} из {control_all} = {baseline:.0%}"
+        f"  <-- с этим сравнивается покрытие"
+    )
 
     if args.json:
         Path(args.json).write_text(
