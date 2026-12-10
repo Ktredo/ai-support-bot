@@ -35,3 +35,7 @@ jobs:
             '2026-12-08 21:05:11 | INFO | fastpath=hit mode=bank_support score=0.83 margin=0.21' \
             '2026-12-08 21:05:12 | INFO | template=hit id=documents mode=bank_support' \
             | python eval_traffic.py -
+
+      # Гейт на детекторе инъекций: падает, если стало хуже замороженной базы.
+      - name: Injection detector gate
+        run: python eval_injection.py
