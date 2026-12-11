@@ -30,12 +30,24 @@ NEGATION_STEMS = frozenset(word[:PREFIX] for word in NEGATIONS)
 # что отрицание есть с обеих сторон, и тогда оно не должно мешать.
 POLARITY_PENALTY = 0.7
 
+# Противоположные действия. «Почему списали» и «почему зачислили» — разные
+# вопросы, хотя все остальные слова совпадают. Список короткий и объявленный:
+# это не попытка понять смысл, а защита от известной пары.
+ANTONYM_PAIRS = (
+    ("списа", "зачисл"),
+    ("снят", "налож"),
+    ("снять", "налож"),
+    ("верну", "удерж"),
+    ("возврат", "удержан"),
+)
+
 
 @dataclass(frozen=True)
 class Candidate:
     question: str
     answer: str
     score: float
+    polarity_ok: bool = True
 
 
 @dataclass(frozen=True)
@@ -84,9 +96,43 @@ def dice(left: str, right: str) -> float:
     return score
 
 
+def negation_count(text: str) -> int:
+    """Сколько отрицаний в тексте.
+
+    Считать штуками, а не «есть/нет»: «что нужно сделать, чтобы не было ареста»
+    и «что НЕ нужно сделать, чтобы не было ареста» содержат отрицание оба, но
+    вопросы разные.
+    """
+    words = re.findall(r"\w+", (text or "").lower())
+    return sum(1 for word in words if word in NEGATIONS)
+
+
+def antonym_mismatch(left: str, right: str) -> bool:
+    """В одном тексте действие, в другом — его противоположность."""
+    left_lower, right_lower = left.lower(), right.lower()
+    for first, second in ANTONYM_PAIRS:
+        if (first in left_lower and second in right_lower) or (
+            second in left_lower and first in right_lower
+        ):
+            return True
+    return False
+
+
 def rank(question: str, items, limit: int = MAX_CANDIDATES) -> list[Candidate]:
     """Ранжирует пары (вопрос БЗ, ответ) по близости к вопросу клиента."""
-    scored = [Candidate(kb_question, answer, dice(question, kb_question)) for kb_question, answer in items]
+    questioned = negation_count(question)
+    scored = [
+        Candidate(
+            kb_question,
+            answer,
+            dice(question, kb_question),
+            polarity_ok=(
+                questioned == negation_count(kb_question)
+                and not antonym_mismatch(question, kb_question)
+            ),
+        )
+        for kb_question, answer in items
+    ]
     scored.sort(key=lambda candidate: -candidate.score)
     return scored[:limit]
 
@@ -107,6 +153,8 @@ def decide(
 
     if best.score < min_score:
         return Decision(None, None, best.score, margin, f"низкая уверенность {best.score:.2f}")
+    if not best.polarity_ok:
+        return Decision(None, None, best.score, margin, "другая полярность или действие")
     if margin < min_margin:
         return Decision(None, None, best.score, margin, "неоднозначно: два похожих вопроса")
     return Decision(best.answer, best.question, best.score, margin, "точное совпадение")

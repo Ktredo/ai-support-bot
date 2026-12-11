@@ -39,3 +39,7 @@ jobs:
       # Гейт на детекторе инъекций: падает, если стало хуже замороженной базы.
       - name: Injection detector gate
         run: python eval_injection.py
+
+      # Метаморфные инварианты: любое нарушение роняет сборку.
+      - name: Metamorphic invariants
+        run: python eval_metamorph.py
