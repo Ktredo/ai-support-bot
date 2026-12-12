@@ -37,6 +37,10 @@ TOPIC_KEYWORDS = {
     "card": ("карт", "блокир", "счёт", "счет", "платеж"),
 }
 
+# Восстановление запаса сил: полный с нуля — за десять минут простоя.
+# В симуляторе это было, в сервисе не было, и оператор «выгорал» навсегда.
+RECOVERY_PER_MINUTE = 0.1
+
 
 def estimate_tone(text: str) -> float:
     """0 — спокойно, 1 — агрессия. Детерминированно и объяснимо."""
@@ -84,6 +88,21 @@ class OperatorPool:
     def list(self) -> list:
         return sorted(self.operators.values(), key=lambda operator: operator.id)
 
+    def recover(self) -> None:
+        """Вернуть силы за время простоя. Вызывается перед подсказкой и взятием."""
+        now = self.clock()
+        for operator in self.operators.values():
+            # Оператор, который ещё ничего не брал, не «отдыхал»: иначе первое
+            # же восстановление считает простоем всё время с начала загрузки.
+            if operator.capacity >= 1.0 or operator.last_activity is None:
+                operator.recovered_at = now
+                continue
+
+            since = max(operator.last_activity, operator.recovered_at)
+            minutes = max(0.0, (now - since) / 60.0)
+            operator.capacity = min(1.0, operator.capacity + RECOVERY_PER_MINUTE * minutes)
+            operator.recovered_at = now
+
     def _task(self, escalation: Escalation):
         from escalation import Task
 
@@ -98,6 +117,7 @@ class OperatorPool:
         """Топ кандидатов с ценой. Пусто — если все варианты запрещены."""
         from escalation import candidates
 
+        self.recover()
         task = self._task(escalation)
         return [
             {"operator": operator_id, "cost": value}
@@ -108,6 +128,7 @@ class OperatorPool:
         """Можно ли отдать эту эскалацию этому оператору."""
         from escalation import cost
 
+        self.recover()
         operator = self.get(operator_id)
         if operator is None:
             return False, "нет такого оператора"
@@ -122,6 +143,7 @@ class OperatorPool:
             return
         operator.capacity = max(0.0, operator.capacity - (0.30 if tone >= 0.7 else 0.10))
         operator.handled += 1
+        operator.last_activity = self.clock()
 
 
 def demo_pool(count: int = 6) -> OperatorPool:
@@ -229,9 +251,12 @@ class EscalationQueue:
         with self._lock:
             items = list(self._items.values())
 
+        now = self.clock()
+        queued = [item for item in items if item.status == "queued"]
         return {
-            "queued": sum(1 for item in items if item.status == "queued"),
+            "queued": len(queued),
             "claimed": sum(1 for item in items if item.status == "claimed"),
+            "oldest_wait_seconds": round(max((now - item.created_at for item in queued), default=0.0), 1),
             "by_reason": {
                 reason: sum(1 for item in items if item.reason == reason)
                 for reason in REASONS

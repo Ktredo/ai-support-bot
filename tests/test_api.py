@@ -30,6 +30,7 @@ def reset_state(monkeypatch):
     api.system = None
     api.limiter = ratelimit.RateLimiter(rate_per_second=1000, burst=1000)
     monkeypatch.delenv("API_TOKEN", raising=False)
+    monkeypatch.delenv("OPERATOR_TOKENS", raising=False)
     yield
     api.system = None
 
@@ -318,3 +319,40 @@ def test_list_shows_candidates(client, fake_system):
 
     assert items[0]["candidates"], "кандидаты должны считаться"
     assert {"operator", "cost"} <= set(items[0]["candidates"][0])
+
+
+def test_claim_needs_operator_token_when_configured(client, fake_system, monkeypatch):
+    from escalations import EscalationQueue, demo_pool
+
+    monkeypatch.setenv("OPERATOR_TOKENS", "op1=secret1")
+    fake_system.escalations = EscalationQueue()
+    fake_system.operators = demo_pool()
+    escalation = fake_system.escalations.create("injection", "arrest", 0.1)
+    url = f"/escalations/{escalation.id}/claim"
+
+    assert client.post(url, json={"operator": "op1"}).status_code == 401
+    assert (
+        client.post(url, json={"operator": "op1"}, headers={"X-Operator-Token": "nope"}).status_code
+        == 403
+    )
+    assert (
+        client.post(url, json={"operator": "op1"}, headers={"X-Operator-Token": "secret1"}).status_code
+        == 200
+    )
+
+
+def test_claim_rejects_unregistered_operator(client, fake_system, monkeypatch):
+    from escalations import EscalationQueue, demo_pool
+
+    monkeypatch.setenv("OPERATOR_TOKENS", "op1=secret1")
+    fake_system.escalations = EscalationQueue()
+    fake_system.operators = demo_pool()
+    escalation = fake_system.escalations.create("injection", "arrest", 0.1)
+
+    response = client.post(
+        f"/escalations/{escalation.id}/claim",
+        json={"operator": "op99"},
+        headers={"X-Operator-Token": "secret1"},
+    )
+
+    assert response.status_code == 403

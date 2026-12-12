@@ -42,6 +42,7 @@ class Operator:
     busy_until: float = 0.0
     handled: int = 0
     recovered_at: float = 0.0
+    last_activity: float | None = None
 
 
 @dataclass

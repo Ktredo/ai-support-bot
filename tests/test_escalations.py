@@ -158,17 +158,14 @@ class Pool(unittest.TestCase):
 
     def test_allow_refuses_bad_pair(self):
         self.pool.get("op1").capacity = 0.1
-        escalation = self.queue.create("injection", "arrest", 0.9)
 
-        allowed, reason = self.pool.allow(escalation, "op1")
+        allowed, reason = self.pool.allow(self.queue.create("injection", "arrest", 0.9), "op1")
 
         self.assertFalse(allowed)
         self.assertIn("плохая пара", reason)
 
     def test_allow_refuses_unknown_operator(self):
-        escalation = self.queue.create("injection", "arrest", 0.1)
-
-        allowed, reason = self.pool.allow(escalation, "op99")
+        allowed, reason = self.pool.allow(self.queue.create("injection", "arrest", 0.1), "op99")
 
         self.assertFalse(allowed)
         self.assertIn("нет такого оператора", reason)
@@ -177,6 +174,65 @@ class Pool(unittest.TestCase):
         self.pool.consume("op2", tone=0.9)
 
         self.assertLess(self.pool.get("op2").capacity, 0.8)
+
+
+class FakeClock:
+    def __init__(self, moment=0.0):
+        self.moment = moment
+
+    def __call__(self):
+        return self.moment
+
+
+class Recovery(unittest.TestCase):
+    def test_capacity_comes_back_after_idle_time(self):
+        """В сервисе силы не восстанавливались, и оператор выгорал навсегда."""
+        clock = FakeClock()
+        pool = demo_pool()
+        pool.clock = clock
+
+        pool.consume("op1", tone=0.9)
+        drained = pool.get("op1").capacity
+        self.assertLess(drained, 1.0)
+
+        clock.moment += 600  # десять минут простоя
+        pool.recover()
+
+        self.assertAlmostEqual(pool.get("op1").capacity, 1.0, places=3)
+
+    def test_recovery_is_capped(self):
+        clock = FakeClock()
+        pool = demo_pool()
+        pool.clock = clock
+        pool.consume("op1", tone=0.9)
+
+        clock.moment += 100_000
+        pool.recover()
+
+        self.assertLessEqual(pool.get("op1").capacity, 1.0)
+
+    def test_banned_operator_becomes_available_again(self):
+        clock = FakeClock()
+        pool = demo_pool()
+        pool.clock = clock
+        escalation = EscalationQueue(clock=clock).create("injection", "arrest", 0.9)
+
+        for _ in range(3):
+            pool.consume("op1", tone=0.9)
+        self.assertFalse(pool.allow(escalation, "op1")[0])
+
+        clock.moment += 900
+        self.assertTrue(pool.allow(escalation, "op1")[0])
+
+    def test_stats_report_oldest_wait(self):
+        clock = FakeClock()
+        queue = EscalationQueue(clock=clock)
+        queue.create("injection", "arrest", 0.1)
+
+        clock.moment += 45
+        stats = queue.stats()
+
+        self.assertAlmostEqual(stats["oldest_wait_seconds"], 45.0, places=1)
 
 
 if __name__ == "__main__":

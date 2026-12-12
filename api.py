@@ -1,4 +1,5 @@
 # api.py
+import hmac
 import logging
 import os
 import time
@@ -173,6 +174,21 @@ class ClaimRequest(BaseModel):
     operator: str = Field(min_length=1, max_length=64)
 
 
+def operator_tokens() -> dict[str, str]:
+    """Пары «оператор=токен» из OPERATOR_TOKENS. Пусто — проверка выключена."""
+    raw = os.getenv("OPERATOR_TOKENS", "").strip()
+    if not raw:
+        return {}
+
+    tokens = {}
+    for pair in raw.split(","):
+        if "=" in pair:
+            name, token = pair.split("=", 1)
+            if name.strip() and token.strip():
+                tokens[name.strip()] = token.strip()
+    return tokens
+
+
 @app.get("/escalations", dependencies=[Depends(require_token)])
 def escalations_list(status: str | None = None):
     """Очередь разговоров, которые бот не смог закрыть сам.
@@ -195,15 +211,30 @@ def escalations_list(status: str | None = None):
 
 
 @app.post("/escalations/{escalation_id}/claim", dependencies=[Depends(require_token)])
-def escalations_claim(escalation_id: str, payload: ClaimRequest):
+def escalations_claim(
+    escalation_id: str,
+    payload: ClaimRequest,
+    x_operator_token: str | None = Header(default=None),
+):
     """Взять эскалацию в работу.
 
-    404 — нет такой, 409 — уже забрали или это плохая пара (злой клиент и
-    оператор без запаса сил), 422 — оператор не из пула.
+    401 — включён OPERATOR_TOKENS, а токен оператора не передан; 403 — токен не
+    тот или оператор не зарегистрирован; 404 — нет такой эскалации; 409 — уже
+    забрали или это плохая пара (злой клиент и оператор без запаса сил).
     """
     queue = getattr(system, "escalations", None)
     if queue is None:
         raise HTTPException(status_code=503, detail="Очередь недоступна")
+
+    tokens = operator_tokens()
+    if tokens:
+        expected = tokens.get(payload.operator)
+        if expected is None:
+            raise HTTPException(status_code=403, detail="Оператор не зарегистрирован")
+        if not x_operator_token:
+            raise HTTPException(status_code=401, detail="Нужен заголовок X-Operator-Token")
+        if not hmac.compare_digest(x_operator_token, expected):
+            raise HTTPException(status_code=403, detail="Неверный токен оператора")
 
     escalation = queue.get(escalation_id)
     if escalation is None:
