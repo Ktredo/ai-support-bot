@@ -219,3 +219,63 @@ def test_lifespan_loads_and_clears_system(monkeypatch):
         assert api.system is loaded
 
     assert api.system is None
+
+
+# --- Эскалации ---
+def test_escalations_empty_without_queue(client, fake_system):
+    response = client.get("/escalations")
+
+    assert response.status_code == 200
+    assert response.json()["items"] == []
+    assert response.json()["stats"]["queued"] == 0
+
+
+def test_escalations_list_and_claim(client, fake_system):
+    from escalations import EscalationQueue
+
+    fake_system.escalations = EscalationQueue()
+    fake_system.escalations.create("injection", "arrest", 0.8)
+
+    listed = client.get("/escalations")
+    items = listed.json()["items"]
+    assert len(items) == 1
+    assert items[0]["reason"] == "injection"
+    assert items[0]["status"] == "queued"
+
+    claimed = client.post(f"/escalations/{items[0]['id']}/claim", json={"operator": "op7"})
+    assert claimed.status_code == 200
+    assert claimed.json()["operator"] == "op7"
+    assert claimed.json()["status"] == "claimed"
+
+
+def test_claim_twice_returns_409(client, fake_system):
+    from escalations import EscalationQueue
+
+    fake_system.escalations = EscalationQueue()
+    escalation = fake_system.escalations.create("filter_block", "bank", 0.2)
+    client.post(f"/escalations/{escalation.id}/claim", json={"operator": "op1"})
+
+    again = client.post(f"/escalations/{escalation.id}/claim", json={"operator": "op2"})
+
+    assert again.status_code == 409
+
+
+def test_claim_unknown_returns_404(client, fake_system):
+    from escalations import EscalationQueue
+
+    fake_system.escalations = EscalationQueue()
+
+    response = client.post("/escalations/e-9999/claim", json={"operator": "op1"})
+
+    assert response.status_code == 404
+
+
+def test_claim_requires_operator(client, fake_system):
+    from escalations import EscalationQueue
+
+    fake_system.escalations = EscalationQueue()
+    escalation = fake_system.escalations.create("injection", "bank", 0.9)
+
+    response = client.post(f"/escalations/{escalation.id}/claim", json={"operator": ""})
+
+    assert response.status_code == 422

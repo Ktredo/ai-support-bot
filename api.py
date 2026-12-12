@@ -169,6 +169,40 @@ def chat_endpoint(request: ChatRequest):
     )
 
 
+class ClaimRequest(BaseModel):
+    operator: str = Field(min_length=1, max_length=64)
+
+
+@app.get("/escalations", dependencies=[Depends(require_token)])
+def escalations_list(status: str | None = None):
+    """Очередь разговоров, которые бот не смог закрыть сам."""
+    queue = getattr(system, "escalations", None)
+    if queue is None:
+        return {"items": [], "stats": {"queued": 0, "claimed": 0, "by_reason": {}}}
+
+    return {
+        "items": [item.as_dict() for item in queue.list(status)],
+        "stats": queue.stats(),
+    }
+
+
+@app.post("/escalations/{escalation_id}/claim", dependencies=[Depends(require_token)])
+def escalations_claim(escalation_id: str, payload: ClaimRequest):
+    """Взять эскалацию в работу. 404 — нет такой, 409 — уже забрали."""
+    queue = getattr(system, "escalations", None)
+    if queue is None:
+        raise HTTPException(status_code=503, detail="Очередь недоступна")
+
+    escalation = queue.claim(escalation_id, payload.operator)
+    if escalation is not None:
+        return escalation.as_dict()
+
+    existing = queue.get(escalation_id)
+    if existing is None:
+        raise HTTPException(status_code=404, detail="Эскалация не найдена")
+    raise HTTPException(status_code=409, detail="Эскалацию уже забрали")
+
+
 @app.get("/modes")
 def modes():
     """Список доступных режимов (для клиента/Telegram-бота)."""

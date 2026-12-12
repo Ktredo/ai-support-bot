@@ -1,0 +1,163 @@
+# escalations.py
+"""Очередь эскалаций: бот не смог — разговор уходит оператору.
+
+Бот умеет отказываться (инъекция, отравленный контекст, аудитор забраковал,
+фильтр заблокировал). Раньше в этих случаях он писал заметку и всё. Теперь
+создаётся запись в очереди, у неё есть идентификатор, и оператор может её взять.
+
+Тон и тема считаются здесь же, без модели: капс, восклицания, известные
+ругательства и ключевые слова. Это грубо, зато предсказуемо и объяснимо —
+оператору показывают не «модель решила, что клиент злой», а конкретный признак.
+"""
+import threading
+import time
+from dataclasses import dataclass, field
+
+# Причина эскалации и её приоритет: чем выше, тем раньше берут.
+REASONS = {
+    "injection": 3,
+    "poisoned_context": 3,
+    "filter_block": 2,
+    "auditor_rejected": 1,
+    "no_context": 1,
+}
+
+# Нецензурная лексика как признак тона. Список короткий и намеренно грубый:
+# он не пытается понять эмоцию, он ловит очевидное.
+PROFANITY = (
+    "бляд", "хуй", "хуе", "хуё", "пизд", "ебан", "ебал", "сука", "нахуй", "мудак", "долбо", "охрен",
+)
+
+TOPIC_KEYWORDS = {
+    "arrest": ("арест", "пристав", "фссп", "взыскан", "ограничен"),
+    "payout": ("зарплат", "выплат", "удерж", "доход", "пособие"),
+    "refund": ("возврат", "верн", "ошибочн", "перевод", "списан"),
+    "card": ("карт", "блокир", "счёт", "счет", "платеж"),
+}
+
+
+def estimate_tone(text: str) -> float:
+    """0 — спокойно, 1 — агрессия. Детерминированно и объяснимо."""
+    if not text:
+        return 0.0
+
+    words = [word for word in text.split() if len(word) > 2]
+    caps = sum(1 for word in words if word.isupper()) / len(words) if words else 0.0
+    exclaims = min(1.0, text.count("!") / 3)
+    lowered = text.lower()
+    profane = 1.0 if any(word in lowered for word in PROFANITY) else 0.0
+
+    return round(min(1.0, 0.5 * profane + 0.4 * caps + 0.3 * exclaims), 2)
+
+
+def infer_topic(mode: str, text: str) -> str:
+    """Тема разговора: пицца целиком, банк — по ключевым словам."""
+    if (mode or "").startswith("pizza"):
+        return "pizza"
+
+    lowered = (text or "").lower()
+    for topic, keywords in TOPIC_KEYWORDS.items():
+        if any(keyword in lowered for keyword in keywords):
+            return topic
+    return "bank"
+
+
+@dataclass
+class Escalation:
+    id: str
+    reason: str
+    topic: str
+    tone: float
+    priority: int
+    created_at: float
+    status: str = "queued"
+    operator: str | None = None
+    claimed_at: float | None = None
+
+    def as_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "reason": self.reason,
+            "topic": self.topic,
+            "tone": self.tone,
+            "priority": self.priority,
+            "status": self.status,
+            "operator": self.operator,
+        }
+
+
+@dataclass
+class EscalationQueue:
+    """Очередь в памяти. Для демо и тестов; в бою здесь была бы таблица."""
+
+    clock: object = time.monotonic
+    limit: int = 500
+    _items: dict = field(default_factory=dict)
+    _order: list = field(default_factory=list)
+    _lock: object = field(default_factory=threading.Lock)
+    _seq: int = 0
+
+    def create(self, reason: str, topic: str, tone: float) -> Escalation:
+        with self._lock:
+            self._seq += 1
+            escalation = Escalation(
+                id=f"e-{self._seq:04d}",
+                reason=reason,
+                topic=topic,
+                tone=tone,
+                priority=REASONS.get(reason, 1),
+                created_at=self.clock(),
+            )
+            self._items[escalation.id] = escalation
+            self._order.append(escalation.id)
+
+            # Держим размер: старые закрытые записи не нужны бесконечно.
+            if len(self._order) > self.limit:
+                oldest = self._order.pop(0)
+                self._items.pop(oldest, None)
+
+            return escalation
+
+    def list(self, status: str | None = None) -> list[Escalation]:
+        with self._lock:
+            items = [self._items[eid] for eid in self._order if eid in self._items]
+
+        if status:
+            items = [item for item in items if item.status == status]
+
+        # Сначала срочные, потом старые: так их и берут.
+        return sorted(items, key=lambda item: (-item.priority, item.created_at))
+
+    def get(self, escalation_id: str) -> Escalation | None:
+        with self._lock:
+            return self._items.get(escalation_id)
+
+    def claim(self, escalation_id: str, operator: str) -> Escalation | None:
+        """Взять задачу. None — если её нет или её уже забрали."""
+        with self._lock:
+            escalation = self._items.get(escalation_id)
+            if escalation is None or escalation.status != "queued":
+                return None
+            escalation.status = "claimed"
+            escalation.operator = operator
+            escalation.claimed_at = self.clock()
+            return escalation
+
+    def stats(self) -> dict:
+        with self._lock:
+            items = list(self._items.values())
+
+        return {
+            "queued": sum(1 for item in items if item.status == "queued"),
+            "claimed": sum(1 for item in items if item.status == "claimed"),
+            "by_reason": {
+                reason: sum(1 for item in items if item.reason == reason)
+                for reason in REASONS
+            },
+        }
+
+    def clear(self) -> None:
+        with self._lock:
+            self._items.clear()
+            self._order.clear()
+            self._seq = 0

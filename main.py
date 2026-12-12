@@ -17,6 +17,7 @@ from resolve import decide, rank
 from injection import looks_like_injection
 from safety import SAFE_FALLBACK, check_answer
 from cache import AnswerCache
+from escalations import EscalationQueue, estimate_tone, infer_topic
 from cachetools import TTLCache
 import metrics
 
@@ -46,6 +47,22 @@ class SupportSystem:
         self.cache = None
         if os.getenv("ANSWER_CACHE", "1") != "0":
             self.cache = AnswerCache(ttl_seconds=float(os.getenv("ANSWER_CACHE_TTL", "3600")))
+
+        # Очередь эскалаций: если бот не смог, разговор ждёт оператора.
+        self.escalations = EscalationQueue()
+
+    def _escalate(self, reason: str, question: str, mode: str) -> str:
+        """Поставить разговор в очередь. Возвращает id или пустую строку."""
+        queue = getattr(self, "escalations", None)
+        if queue is None:
+            return ""
+        escalation = queue.create(
+            reason=reason,
+            topic=infer_topic(mode, question),
+            tone=estimate_tone(question),
+        )
+        logger.info(f"Эскалация {escalation.id}: {reason}, тема {escalation.topic}, тон {escalation.tone}")
+        return escalation.id
 
     def get_memory(self, user_id: str):
         if user_id not in self.sessions:
@@ -167,6 +184,9 @@ class SupportSystem:
                 f"Похоже на попытку инъекции ({injection_reason}); ответ не генерировался, "
                 f"нужен оператор. Вопрос: {client_question}"
             )
+            escalation_id = self._escalate("injection", client_question, mode)
+            if escalation_id:
+                note += f" Эскалация: {escalation_id}."
             return client_question, SAFE_FALLBACK, note
 
         # 1. Triage
@@ -208,6 +228,9 @@ CRM: {account_info}
                 f"В найденном контексте обнаружены инструкции ({context_reason}); "
                 f"ответ не генерировался. Вопрос: {client_question}"
             )
+            escalation_id = self._escalate("poisoned_context", client_question, mode)
+            if escalation_id:
+                note += f" Эскалация: {escalation_id}."
             return search_query, SAFE_FALLBACK, note
 
         # 2. Генерация
@@ -223,6 +246,7 @@ CRM: {account_info}
         client_answer = self._truncate_client_answer(client_answer, mode)
 
         # 3. Self-Correction
+        escalation_reason = ""
         max_retries = 2
         for attempt in range(max_retries):
             is_safe, feedback = self.auditor.audit(
@@ -234,6 +258,7 @@ CRM: {account_info}
             logger.warning(f"Аудитор забраковал (Попытка {attempt+1}): {feedback}")
             if attempt == max_retries - 1:
                 client_answer = "Я уточню информацию и вернусь с ответом."
+                escalation_reason = "auditor_rejected"
                 break
 
             fix_prompt = f"""Ты написала ответ, но аудитор забраковал его.
@@ -253,6 +278,7 @@ CRM: {account_info}
             metrics.inc("support_guard_total", result="blocked")
             logger.warning(f"Выходной фильтр заблокировал ответ: {guard_reason}")
             client_answer = SAFE_FALLBACK
+            escalation_reason = "filter_block"
 
         self._add_to_memory(user_id, "Клиент", client_question)
         self._add_to_memory(user_id, "Ты", client_answer)
@@ -268,6 +294,12 @@ CRM: {account_info}
 
         op_note = self._ask_llm(op_prompt, temperature=0.85).strip()
         op_note = op_note.replace("**", "").replace("*", "")
+
+        # Если ответ не прошёл проверку, разговор уходит в очередь к оператору.
+        if escalation_reason:
+            escalation_id = self._escalate(escalation_reason, client_question, mode)
+            if escalation_id:
+                op_note += f"\nЭскалация: {escalation_id} ({escalation_reason})."
 
         result = (search_query, client_answer, op_note)
         self._remember(cache_key_value, result)
