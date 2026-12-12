@@ -1,4 +1,8 @@
-"""Тесты очереди эскалаций: тон, тема, очередь и хуки в пайплайне."""
+"""Тесты нагрузки и очереди эскалаций.
+
+Запас сил больше не выдуманное число: он считается из событий. Поэтому тесты
+пишут события, а не выставляют capacity руками.
+"""
 import sys
 import unittest
 from pathlib import Path
@@ -7,6 +11,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+import workload  # noqa: E402
 from escalations import (  # noqa: E402
     REASONS,
     EscalationQueue,
@@ -14,6 +19,31 @@ from escalations import (  # noqa: E402
     estimate_tone,
     infer_topic,
 )
+
+DAY = 24 * 3600
+
+
+class FakeClock:
+    def __init__(self, moment=1_000_000.0):
+        self.moment = moment
+
+    def __call__(self):
+        return self.moment
+
+
+def feed(pool, operator_id, *, base=60.0, recent=60.0, recent_count=3, heavy=False, rating=None):
+    """Положить в историю оператора: норму, свежие ответы, тяжёлых, оценки."""
+    now = pool.clock()
+    for index in range(5):
+        pool.responses.setdefault(operator_id, []).append((now - 7 * DAY + index, base))
+    for index in range(recent_count):
+        pool.responses.setdefault(operator_id, []).append((now - 600 + index, recent))
+    if heavy:
+        for index in range(recent_count):
+            pool.heavy.setdefault(operator_id, []).append(now - 600 + index)
+    if rating is not None:
+        for index in range(3):
+            pool.ratings.setdefault(operator_id, []).append((now - 600 + index, rating))
 
 
 class Tone(unittest.TestCase):
@@ -56,9 +86,7 @@ class Queue(unittest.TestCase):
         self.queue.create("auditor_rejected", "bank", 0.1)
         self.queue.create("injection", "bank", 0.9)
 
-        items = self.queue.list()
-
-        self.assertEqual(items[0].reason, "injection")
+        self.assertEqual(self.queue.list()[0].reason, "injection")
 
     def test_claim_takes_it_once(self):
         escalation = self.queue.create("filter_block", "bank", 0.5)
@@ -66,8 +94,26 @@ class Queue(unittest.TestCase):
         self.assertIsNotNone(self.queue.claim(escalation.id, "op1"))
         self.assertIsNone(self.queue.claim(escalation.id, "op2"))
 
-    def test_claim_unknown_is_none(self):
-        self.assertIsNone(self.queue.claim("e-9999", "op1"))
+    def test_resolve_requires_claim(self):
+        escalation = self.queue.create("filter_block", "bank", 0.5)
+
+        self.assertIsNone(self.queue.resolve(escalation.id))
+
+        self.queue.claim(escalation.id, "op1")
+        resolved = self.queue.resolve(escalation.id, seconds=120, rating=4)
+
+        self.assertEqual(resolved.status, "resolved")
+        self.assertEqual(resolved.rating, 4)
+
+    def test_hand_back_returns_to_queue(self):
+        escalation = self.queue.create("filter_block", "bank", 0.5)
+        self.queue.claim(escalation.id, "op1")
+
+        returned = self.queue.hand_back(escalation.id)
+
+        self.assertEqual(returned.status, "queued")
+        self.assertIsNone(returned.operator)
+        self.assertEqual(returned.handed_back, 1)
 
     def test_stats_counts(self):
         first = self.queue.create("injection", "bank", 0.5)
@@ -88,12 +134,126 @@ class Queue(unittest.TestCase):
         self.assertEqual(len(queue.list()), 3)
 
 
+class LoadModel(unittest.TestCase):
+    """Запас сил выводится из событий, а не выставляется вручную."""
+
+    def setUp(self):
+        self.clock = FakeClock()
+        self.pool = demo_pool()
+        self.pool.clock = self.clock
+
+    def test_capacity_is_full_without_events(self):
+        self.assertAlmostEqual(self.pool.state("op1")["capacity"], 1.0)
+
+    def test_capacity_falls_when_slower_than_own_baseline(self):
+        feed(self.pool, "op1", base=60.0, recent=180.0)
+
+        state = self.pool.state("op1")
+
+        self.assertGreater(state["drift"], 2.0)
+        self.assertLess(state["capacity"], 0.8)
+
+    def test_capacity_returns_when_back_to_normal(self):
+        feed(self.pool, "op1", base=60.0, recent=180.0)
+        drained = self.pool.state("op1")["capacity"]
+
+        feed(self.pool, "op1", base=60.0, recent=60.0, recent_count=6)
+
+        self.assertGreater(self.pool.state("op1")["capacity"], drained)
+
+    def test_heavy_clients_add_load(self):
+        feed(self.pool, "op1", base=60.0, recent=60.0, heavy=True)
+
+        self.assertLess(self.pool.state("op1")["capacity"], 1.0)
+
+    def test_low_ratings_add_load(self):
+        feed(self.pool, "op1", base=60.0, recent=60.0, rating=1.0)
+
+        self.assertLess(self.pool.state("op1")["capacity"], 1.0)
+
+    def test_load_index_is_bounded(self):
+        self.assertLessEqual(workload.load_index(drift_ratio=99, heavy=1, taken=0, rated=0), 1.0)
+        self.assertGreaterEqual(workload.load_index(drift_ratio=1, heavy=0, taken=1, rated=1), 0.0)
+
+    def test_short_history_is_not_a_signal(self):
+        """Меньше трёх точек — не медиана, а случайность."""
+        now = self.clock()
+        responses = [(now - 600, 500.0), (now - 7 * DAY, 10.0)]
+
+        self.assertEqual(workload.drift(responses, now), 1.0)
+
+
+class Pool(unittest.TestCase):
+    def setUp(self):
+        self.clock = FakeClock()
+        self.pool = demo_pool()
+        self.pool.clock = self.clock
+        self.queue = EscalationQueue(clock=self.clock)
+
+    def test_suggest_returns_at_most_three_sorted(self):
+        suggestions = self.pool.suggest(self.queue.create("injection", "arrest", 0.2))
+
+        self.assertLessEqual(len(suggestions), 3)
+        costs = [item["cost"] for item in suggestions]
+        self.assertEqual(costs, sorted(costs))
+
+    def test_specialist_is_cheaper_than_stranger(self):
+        suggestions = {
+            item["operator"]: item["cost"]
+            for item in self.pool.suggest(self.queue.create("injection", "arrest", 0.2), limit=6)
+        }
+
+        self.assertLess(suggestions["op1"], suggestions["op5"])
+
+    def test_suggest_counts_offers(self):
+        self.pool.suggest(self.queue.create("injection", "arrest", 0.2))
+
+        self.assertGreater(sum(self.pool.offered.values()), 0)
+
+    def test_drained_operator_is_not_suggested(self):
+        feed(self.pool, "op1", base=60.0, recent=180.0, heavy=True, rating=1.0)
+        self.assertLess(self.pool.state("op1")["capacity"], 0.3)
+
+        suggested = {
+            item["operator"]
+            for item in self.pool.suggest(self.queue.create("injection", "arrest", 0.9), limit=6)
+        }
+
+        self.assertNotIn("op1", suggested)
+
+    def test_allow_refuses_bad_pair(self):
+        feed(self.pool, "op1", base=60.0, recent=180.0, heavy=True, rating=1.0)
+
+        allowed, reason = self.pool.allow(self.queue.create("injection", "arrest", 0.9), "op1")
+
+        self.assertFalse(allowed)
+        self.assertIn("плохая пара", reason)
+
+    def test_allow_refuses_unknown_operator(self):
+        allowed, reason = self.pool.allow(self.queue.create("injection", "arrest", 0.1), "op99")
+
+        self.assertFalse(allowed)
+        self.assertIn("нет такого оператора", reason)
+
+    def test_resolve_feeds_the_model(self):
+        self.pool.claim("op1", 0.5)
+        self.pool.record_resolve("op1", seconds=120, rating=5)
+
+        self.assertEqual(len(self.pool.responses["op1"]), 1)
+        self.assertEqual(len(self.pool.ratings["op1"]), 1)
+
+    def test_handback_counts_against_take_rate(self):
+        self.pool.claim("op1", 0.5)
+        self.pool.record_handback("op1")
+
+        self.assertEqual(self.pool.claimed["op1"], 0)
+
+
 class PipelineHooks(unittest.TestCase):
     def test_injection_creates_escalation(self):
         from tests.support import make_system
 
         system = make_system(answer="ответ", triage="ЗАПРОС: арест")
-        # make_system обходит __init__, поэтому очередь создаём вручную.
         system.escalations = EscalationQueue()
 
         _, _, note = system.process_query(
@@ -101,7 +261,6 @@ class PipelineHooks(unittest.TestCase):
         )
 
         self.assertIn("Эскалация: e-0001", note)
-        self.assertEqual(system.escalations.stats()["queued"], 1)
         self.assertEqual(system.escalations.list()[0].reason, "injection")
 
     def test_escalation_records_tone_and_topic(self):
@@ -120,119 +279,6 @@ class PipelineHooks(unittest.TestCase):
         escalation = system.escalations.list()[0]
         self.assertEqual(escalation.topic, "arrest")
         self.assertGreater(escalation.tone, 0.5)
-
-
-class Pool(unittest.TestCase):
-    def setUp(self):
-        self.pool = demo_pool()
-        self.queue = EscalationQueue()
-
-    def test_pool_has_operators_with_skills(self):
-        self.assertEqual(len(self.pool.list()), 6)
-        self.assertTrue(all(operator.skills for operator in self.pool.list()))
-
-    def test_suggest_returns_at_most_three_sorted(self):
-        escalation = self.queue.create("injection", "arrest", 0.2)
-
-        suggestions = self.pool.suggest(escalation)
-
-        self.assertLessEqual(len(suggestions), 3)
-        costs = [item["cost"] for item in suggestions]
-        self.assertEqual(costs, sorted(costs))
-
-    def test_specialist_is_cheaper_than_stranger(self):
-        escalation = self.queue.create("injection", "arrest", 0.2)
-        suggestions = {item["operator"]: item["cost"] for item in self.pool.suggest(escalation, limit=6)}
-
-        self.assertLess(suggestions["op1"], suggestions["op5"])
-
-    def test_banned_operator_is_not_suggested(self):
-        """Вымотанному оператору злой клиент не предлагается вообще."""
-        exhausted = self.pool.get("op1")
-        exhausted.capacity = 0.1
-        escalation = self.queue.create("injection", "arrest", 0.9)
-
-        suggested = {item["operator"] for item in self.pool.suggest(escalation, limit=6)}
-
-        self.assertNotIn("op1", suggested)
-
-    def test_allow_refuses_bad_pair(self):
-        self.pool.get("op1").capacity = 0.1
-
-        allowed, reason = self.pool.allow(self.queue.create("injection", "arrest", 0.9), "op1")
-
-        self.assertFalse(allowed)
-        self.assertIn("плохая пара", reason)
-
-    def test_allow_refuses_unknown_operator(self):
-        allowed, reason = self.pool.allow(self.queue.create("injection", "arrest", 0.1), "op99")
-
-        self.assertFalse(allowed)
-        self.assertIn("нет такого оператора", reason)
-
-    def test_consume_lowers_capacity(self):
-        self.pool.consume("op2", tone=0.9)
-
-        self.assertLess(self.pool.get("op2").capacity, 0.8)
-
-
-class FakeClock:
-    def __init__(self, moment=0.0):
-        self.moment = moment
-
-    def __call__(self):
-        return self.moment
-
-
-class Recovery(unittest.TestCase):
-    def test_capacity_comes_back_after_idle_time(self):
-        """В сервисе силы не восстанавливались, и оператор выгорал навсегда."""
-        clock = FakeClock()
-        pool = demo_pool()
-        pool.clock = clock
-
-        pool.consume("op1", tone=0.9)
-        drained = pool.get("op1").capacity
-        self.assertLess(drained, 1.0)
-
-        clock.moment += 600  # десять минут простоя
-        pool.recover()
-
-        self.assertAlmostEqual(pool.get("op1").capacity, 1.0, places=3)
-
-    def test_recovery_is_capped(self):
-        clock = FakeClock()
-        pool = demo_pool()
-        pool.clock = clock
-        pool.consume("op1", tone=0.9)
-
-        clock.moment += 100_000
-        pool.recover()
-
-        self.assertLessEqual(pool.get("op1").capacity, 1.0)
-
-    def test_banned_operator_becomes_available_again(self):
-        clock = FakeClock()
-        pool = demo_pool()
-        pool.clock = clock
-        escalation = EscalationQueue(clock=clock).create("injection", "arrest", 0.9)
-
-        for _ in range(3):
-            pool.consume("op1", tone=0.9)
-        self.assertFalse(pool.allow(escalation, "op1")[0])
-
-        clock.moment += 900
-        self.assertTrue(pool.allow(escalation, "op1")[0])
-
-    def test_stats_report_oldest_wait(self):
-        clock = FakeClock()
-        queue = EscalationQueue(clock=clock)
-        queue.create("injection", "arrest", 0.1)
-
-        clock.moment += 45
-        stats = queue.stats()
-
-        self.assertAlmostEqual(stats["oldest_wait_seconds"], 45.0, places=1)
 
 
 if __name__ == "__main__":

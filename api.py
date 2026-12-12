@@ -174,6 +174,26 @@ class ClaimRequest(BaseModel):
     operator: str = Field(min_length=1, max_length=64)
 
 
+class ResolveRequest(BaseModel):
+    seconds: float | None = Field(default=None, ge=0)
+    rating: float | None = Field(default=None, ge=0, le=5)
+
+
+def require_operator(operator: str, token: str | None) -> None:
+    """Проверка токена оператора, если OPERATOR_TOKENS задан."""
+    tokens = operator_tokens()
+    if not tokens:
+        return
+
+    expected = tokens.get(operator)
+    if expected is None:
+        raise HTTPException(status_code=403, detail="Оператор не зарегистрирован")
+    if not token:
+        raise HTTPException(status_code=401, detail="Нужен заголовок X-Operator-Token")
+    if not hmac.compare_digest(token, expected):
+        raise HTTPException(status_code=403, detail="Неверный токен оператора")
+
+
 def operator_tokens() -> dict[str, str]:
     """Пары «оператор=токен» из OPERATOR_TOKENS. Пусто — проверка выключена."""
     raw = os.getenv("OPERATOR_TOKENS", "").strip()
@@ -226,15 +246,7 @@ def escalations_claim(
     if queue is None:
         raise HTTPException(status_code=503, detail="Очередь недоступна")
 
-    tokens = operator_tokens()
-    if tokens:
-        expected = tokens.get(payload.operator)
-        if expected is None:
-            raise HTTPException(status_code=403, detail="Оператор не зарегистрирован")
-        if not x_operator_token:
-            raise HTTPException(status_code=401, detail="Нужен заголовок X-Operator-Token")
-        if not hmac.compare_digest(x_operator_token, expected):
-            raise HTTPException(status_code=403, detail="Неверный токен оператора")
+    require_operator(payload.operator, x_operator_token)
 
     escalation = queue.get(escalation_id)
     if escalation is None:
@@ -252,9 +264,64 @@ def escalations_claim(
         raise HTTPException(status_code=409, detail="Эскалацию уже забрали")
 
     if pool is not None:
-        pool.consume(payload.operator, claimed.tone)
+        pool.claim(payload.operator, claimed.tone)
 
     return claimed.as_dict()
+
+
+@app.post("/escalations/{escalation_id}/resolve", dependencies=[Depends(require_token)])
+def escalations_resolve(
+    escalation_id: str,
+    payload: ResolveRequest,
+    x_operator_token: str | None = Header(default=None),
+):
+    """Закрыть эскалацию. Время и оценка клиента идут в нагрузку оператора."""
+    queue = getattr(system, "escalations", None)
+    if queue is None:
+        raise HTTPException(status_code=503, detail="Очередь недоступна")
+
+    existing = queue.get(escalation_id)
+    if existing is None:
+        raise HTTPException(status_code=404, detail="Эскалация не найдена")
+    if existing.operator:
+        require_operator(existing.operator, x_operator_token)
+
+    resolved = queue.resolve(escalation_id, payload.seconds, payload.rating)
+    if resolved is None:
+        raise HTTPException(status_code=409, detail="Эскалация не взята")
+
+    pool = getattr(system, "operators", None)
+    if pool is not None and resolved.operator:
+        seconds = payload.seconds
+        if seconds is None and resolved.claimed_at is not None and resolved.resolved_at is not None:
+            seconds = resolved.resolved_at - resolved.claimed_at
+        pool.record_resolve(resolved.operator, seconds or 0.0, resolved.rating)
+
+    return resolved.as_dict()
+
+
+@app.post("/escalations/{escalation_id}/return", dependencies=[Depends(require_token)])
+def escalations_return(
+    escalation_id: str,
+    payload: ClaimRequest,
+    x_operator_token: str | None = Header(default=None),
+):
+    """Вернуть эскалацию в очередь: считается как невзятая."""
+    queue = getattr(system, "escalations", None)
+    if queue is None:
+        raise HTTPException(status_code=503, detail="Очередь недоступна")
+
+    require_operator(payload.operator, x_operator_token)
+
+    returned = queue.hand_back(escalation_id)
+    if returned is None:
+        raise HTTPException(status_code=409, detail="Эскалация не взята или не найдена")
+
+    pool = getattr(system, "operators", None)
+    if pool is not None:
+        pool.record_handback(payload.operator)
+
+    return returned.as_dict()
 
 
 @app.get("/modes")

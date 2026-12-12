@@ -15,6 +15,8 @@ import threading
 import time
 from dataclasses import dataclass, field
 
+from escalation import BAD_PAIR_TONE
+
 # Причина эскалации и её приоритет: чем выше, тем раньше берут.
 REASONS = {
     "injection": 3,
@@ -37,9 +39,9 @@ TOPIC_KEYWORDS = {
     "card": ("карт", "блокир", "счёт", "счет", "платеж"),
 }
 
-# Восстановление запаса сил: полный с нуля — за десять минут простоя.
-# В симуляторе это было, в сервисе не было, и оператор «выгорал» навсегда.
-RECOVERY_PER_MINUTE = 0.1
+# Восстановление больше не считается по счётчику: запас сил выводится из
+# событий (время ответа относительно собственной нормы, доля тяжёлых клиентов,
+# доля отказов, оценки клиентов) — см. workload.py.
 
 
 def estimate_tone(text: str) -> float:
@@ -78,6 +80,13 @@ class OperatorPool:
 
     clock: object = time.monotonic
     operators: dict = field(default_factory=dict)
+    # События, из которых считается нагрузка. Только наблюдаемое: время,
+    # оценки клиентов и факты по задачам. Никаких кликов и движений мыши.
+    responses: dict = field(default_factory=dict)   # id -> [(момент, секунды)]
+    heavy: dict = field(default_factory=dict)       # id -> [момент тяжёлого клиента]
+    ratings: dict = field(default_factory=dict)     # id -> [(момент, оценка 1..5)]
+    offered: dict = field(default_factory=dict)     # id -> сколько показали
+    claimed: dict = field(default_factory=dict)     # id -> сколько взял
 
     def add(self, operator) -> None:
         self.operators[operator.id] = operator
@@ -88,20 +97,42 @@ class OperatorPool:
     def list(self) -> list:
         return sorted(self.operators.values(), key=lambda operator: operator.id)
 
-    def recover(self) -> None:
-        """Вернуть силы за время простоя. Вызывается перед подсказкой и взятием."""
+    def refresh(self) -> None:
+        """Пересчитать запас сил по наблюдаемым событиям.
+
+        Не по счётчику «сколько раз брал», а по отклонению от собственной нормы:
+        время ответа, доля тяжёлых клиентов, доля отказов, оценки клиентов.
+        """
+        import workload
+
         now = self.clock()
         for operator in self.operators.values():
-            # Оператор, который ещё ничего не брал, не «отдыхал»: иначе первое
-            # же восстановление считает простоем всё время с начала загрузки.
-            if operator.capacity >= 1.0 or operator.last_activity is None:
-                operator.recovered_at = now
-                continue
+            operator.capacity = workload.capacity(
+                responses=self.responses.get(operator.id, []),
+                heavy=self.heavy.get(operator.id, []),
+                ratings=self.ratings.get(operator.id, []),
+                offered=self.offered.get(operator.id, 0),
+                claimed=self.claimed.get(operator.id, 0),
+                now=now,
+            )
 
-            since = max(operator.last_activity, operator.recovered_at)
-            minutes = max(0.0, (now - since) / 60.0)
-            operator.capacity = min(1.0, operator.capacity + RECOVERY_PER_MINUTE * minutes)
-            operator.recovered_at = now
+    def state(self, operator_id: str) -> dict:
+        """Из чего сложился запас: для оператора и для разбора."""
+        import workload
+
+        return workload.explain(
+            responses=self.responses.get(operator_id, []),
+            heavy=self.heavy.get(operator_id, []),
+            ratings=self.ratings.get(operator_id, []),
+            offered=self.offered.get(operator_id, 0),
+            claimed=self.claimed.get(operator_id, 0),
+            now=self.clock(),
+        )
+
+    def offer(self, operator_ids) -> None:
+        """Задачу показали этим операторам — считается для доли отказов."""
+        for operator_id in operator_ids:
+            self.offered[operator_id] = self.offered.get(operator_id, 0) + 1
 
     def _task(self, escalation: Escalation):
         from escalation import Task
@@ -117,18 +148,20 @@ class OperatorPool:
         """Топ кандидатов с ценой. Пусто — если все варианты запрещены."""
         from escalation import candidates
 
-        self.recover()
+        self.refresh()
         task = self._task(escalation)
-        return [
+        suggestions = [
             {"operator": operator_id, "cost": value}
             for operator_id, value in candidates(task, self.list(), self.clock(), limit)
         ]
+        self.offer(item["operator"] for item in suggestions)
+        return suggestions
 
     def allow(self, escalation: Escalation, operator_id: str) -> tuple[bool, str]:
         """Можно ли отдать эту эскалацию этому оператору."""
         from escalation import cost
 
-        self.recover()
+        self.refresh()
         operator = self.get(operator_id)
         if operator is None:
             return False, "нет такого оператора"
@@ -136,14 +169,33 @@ class OperatorPool:
             return False, "плохая пара: злой клиент и оператор без запаса сил"
         return True, ""
 
-    def consume(self, operator_id: str, tone: float) -> None:
-        """После взятия запас сил падает: тяжёлый клиент дороже."""
-        operator = self.get(operator_id)
-        if operator is None:
+    def claim(self, operator_id: str, tone: float) -> None:
+        """Задача взята: считаем как взятую и отмечаем тяжёлого клиента."""
+        if self.get(operator_id) is None:
             return
-        operator.capacity = max(0.0, operator.capacity - (0.30 if tone >= 0.7 else 0.10))
+
+        self.claimed[operator_id] = self.claimed.get(operator_id, 0) + 1
+        if tone >= BAD_PAIR_TONE:
+            self.heavy.setdefault(operator_id, []).append(self.clock())
+
+        operator = self.get(operator_id)
         operator.handled += 1
         operator.last_activity = self.clock()
+
+    def record_resolve(self, operator_id: str, seconds: float, rating: float | None = None) -> None:
+        """Разговор закрыт: время обработки и оценка клиента, если она есть."""
+        if self.get(operator_id) is None:
+            return
+
+        self.responses.setdefault(operator_id, []).append((self.clock(), max(0.0, seconds)))
+        if rating is not None:
+            self.ratings.setdefault(operator_id, []).append((self.clock(), float(rating)))
+
+    def record_handback(self, operator_id: str) -> None:
+        """Оператор вернул задачу в очередь: считается как невзятая."""
+        if self.get(operator_id) is None:
+            return
+        self.claimed[operator_id] = max(0, self.claimed.get(operator_id, 0) - 1)
 
 
 def demo_pool(count: int = 6) -> OperatorPool:
@@ -177,6 +229,9 @@ class Escalation:
     status: str = "queued"
     operator: str | None = None
     claimed_at: float | None = None
+    resolved_at: float | None = None
+    rating: float | None = None
+    handed_back: int = 0
 
     def as_dict(self) -> dict:
         return {
@@ -187,6 +242,9 @@ class Escalation:
             "priority": self.priority,
             "status": self.status,
             "operator": self.operator,
+            "resolved_at": self.resolved_at,
+            "rating": self.rating,
+            "handed_back": self.handed_back,
         }
 
 
@@ -245,6 +303,34 @@ class EscalationQueue:
             escalation.status = "claimed"
             escalation.operator = operator
             escalation.claimed_at = self.clock()
+            return escalation
+
+    def resolve(
+        self, escalation_id: str, seconds: float | None = None, rating: float | None = None
+    ) -> Escalation | None:
+        """Закрыть задачу. None — если её нет или она не взята."""
+        with self._lock:
+            escalation = self._items.get(escalation_id)
+            if escalation is None or escalation.status != "claimed":
+                return None
+
+            escalation.status = "resolved"
+            escalation.resolved_at = self.clock()
+            if rating is not None:
+                escalation.rating = float(rating)
+            return escalation
+
+    def hand_back(self, escalation_id: str) -> Escalation | None:
+        """Вернуть задачу в очередь. Считается как невзятая."""
+        with self._lock:
+            escalation = self._items.get(escalation_id)
+            if escalation is None or escalation.status != "claimed":
+                return None
+
+            escalation.status = "queued"
+            escalation.operator = None
+            escalation.claimed_at = None
+            escalation.handed_back += 1
             return escalation
 
     def stats(self) -> dict:

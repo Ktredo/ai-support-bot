@@ -282,12 +282,24 @@ def test_claim_requires_operator(client, fake_system):
     assert response.status_code == 422
 
 
+def drain(pool, operator_id):
+    """Наполнить историю оператора так, чтобы запас сил упал ниже порога."""
+    now = pool.clock()
+    day = 24 * 3600
+    for index in range(5):
+        pool.responses.setdefault(operator_id, []).append((now - 7 * day + index, 60.0))
+    for index in range(3):
+        pool.responses.setdefault(operator_id, []).append((now - 600 + index, 180.0))
+        pool.heavy.setdefault(operator_id, []).append(now - 600 + index)
+        pool.ratings.setdefault(operator_id, []).append((now - 600 + index, 1.0))
+
+
 def test_claim_refuses_bad_pair(client, fake_system):
     from escalations import EscalationQueue, demo_pool
 
     fake_system.escalations = EscalationQueue()
     fake_system.operators = demo_pool()
-    fake_system.operators.get("op1").capacity = 0.1
+    drain(fake_system.operators, "op1")
     escalation = fake_system.escalations.create("injection", "arrest", 0.9)
 
     response = client.post(f"/escalations/{escalation.id}/claim", json={"operator": "op1"})
@@ -319,6 +331,54 @@ def test_list_shows_candidates(client, fake_system):
 
     assert items[0]["candidates"], "кандидаты должны считаться"
     assert {"operator", "cost"} <= set(items[0]["candidates"][0])
+
+
+def test_resolve_after_claim(client, fake_system):
+    from escalations import EscalationQueue, demo_pool
+
+    fake_system.escalations = EscalationQueue()
+    fake_system.operators = demo_pool()
+    escalation = fake_system.escalations.create("injection", "arrest", 0.2)
+    client.post(f"/escalations/{escalation.id}/claim", json={"operator": "op1"})
+
+    response = client.post(
+        f"/escalations/{escalation.id}/resolve", json={"seconds": 120, "rating": 4}
+    )
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "resolved"
+    assert response.json()["rating"] == 4
+    # Событие попало в модель нагрузки.
+    assert len(fake_system.operators.responses["op1"]) == 1
+    assert len(fake_system.operators.ratings["op1"]) == 1
+
+
+def test_resolve_without_claim_returns_409(client, fake_system):
+    from escalations import EscalationQueue, demo_pool
+
+    fake_system.escalations = EscalationQueue()
+    fake_system.operators = demo_pool()
+    escalation = fake_system.escalations.create("injection", "arrest", 0.2)
+
+    response = client.post(f"/escalations/{escalation.id}/resolve", json={})
+
+    assert response.status_code == 409
+
+
+def test_return_puts_it_back_in_queue(client, fake_system):
+    from escalations import EscalationQueue, demo_pool
+
+    fake_system.escalations = EscalationQueue()
+    fake_system.operators = demo_pool()
+    escalation = fake_system.escalations.create("injection", "arrest", 0.2)
+    client.post(f"/escalations/{escalation.id}/claim", json={"operator": "op1"})
+
+    response = client.post(f"/escalations/{escalation.id}/return", json={"operator": "op1"})
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "queued"
+    assert response.json()["handed_back"] == 1
+    assert fake_system.operators.claimed["op1"] == 0
 
 
 def test_claim_needs_operator_token_when_configured(client, fake_system, monkeypatch):
