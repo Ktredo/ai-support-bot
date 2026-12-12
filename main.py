@@ -17,7 +17,7 @@ from resolve import decide, rank
 from injection import looks_like_injection
 from safety import SAFE_FALLBACK, check_answer
 from cache import AnswerCache
-from escalations import EscalationQueue, estimate_tone, infer_topic
+from escalations import EscalationQueue, demo_pool, estimate_tone, infer_topic
 from cachetools import TTLCache
 import metrics
 
@@ -49,7 +49,9 @@ class SupportSystem:
             self.cache = AnswerCache(ttl_seconds=float(os.getenv("ANSWER_CACHE_TTL", "3600")))
 
         # Очередь эскалаций: если бот не смог, разговор ждёт оператора.
+        # Пул демонстрационный: компетенции заданы, а не измерены.
         self.escalations = EscalationQueue()
+        self.operators = demo_pool()
 
     def _escalate(self, reason: str, question: str, mode: str) -> str:
         """Поставить разговор в очередь. Возвращает id или пустую строку."""

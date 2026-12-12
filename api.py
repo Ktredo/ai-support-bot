@@ -175,32 +175,55 @@ class ClaimRequest(BaseModel):
 
 @app.get("/escalations", dependencies=[Depends(require_token)])
 def escalations_list(status: str | None = None):
-    """Очередь разговоров, которые бот не смог закрыть сам."""
+    """Очередь разговоров, которые бот не смог закрыть сам.
+
+    Для каждой ждущей эскалации считается топ-3 кандидатов по стоимости:
+    навык, ожидание, риск плохой пары.
+    """
     queue = getattr(system, "escalations", None)
     if queue is None:
         return {"items": [], "stats": {"queued": 0, "claimed": 0, "by_reason": {}}}
 
-    return {
-        "items": [item.as_dict() for item in queue.list(status)],
-        "stats": queue.stats(),
-    }
+    pool = getattr(system, "operators", None)
+    items = []
+    for item in queue.list(status):
+        data = item.as_dict()
+        data["candidates"] = pool.suggest(item) if pool is not None else []
+        items.append(data)
+
+    return {"items": items, "stats": queue.stats()}
 
 
 @app.post("/escalations/{escalation_id}/claim", dependencies=[Depends(require_token)])
 def escalations_claim(escalation_id: str, payload: ClaimRequest):
-    """Взять эскалацию в работу. 404 — нет такой, 409 — уже забрали."""
+    """Взять эскалацию в работу.
+
+    404 — нет такой, 409 — уже забрали или это плохая пара (злой клиент и
+    оператор без запаса сил), 422 — оператор не из пула.
+    """
     queue = getattr(system, "escalations", None)
     if queue is None:
         raise HTTPException(status_code=503, detail="Очередь недоступна")
 
-    escalation = queue.claim(escalation_id, payload.operator)
-    if escalation is not None:
-        return escalation.as_dict()
-
-    existing = queue.get(escalation_id)
-    if existing is None:
+    escalation = queue.get(escalation_id)
+    if escalation is None:
         raise HTTPException(status_code=404, detail="Эскалация не найдена")
-    raise HTTPException(status_code=409, detail="Эскалацию уже забрали")
+
+    pool = getattr(system, "operators", None)
+    if pool is not None:
+        allowed, reason = pool.allow(escalation, payload.operator)
+        if not allowed:
+            status_code = 422 if "нет такого оператора" in reason else 409
+            raise HTTPException(status_code=status_code, detail=reason)
+
+    claimed = queue.claim(escalation_id, payload.operator)
+    if claimed is None:
+        raise HTTPException(status_code=409, detail="Эскалацию уже забрали")
+
+    if pool is not None:
+        pool.consume(payload.operator, claimed.tone)
+
+    return claimed.as_dict()
 
 
 @app.get("/modes")

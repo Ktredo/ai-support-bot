@@ -279,3 +279,42 @@ def test_claim_requires_operator(client, fake_system):
     response = client.post(f"/escalations/{escalation.id}/claim", json={"operator": ""})
 
     assert response.status_code == 422
+
+
+def test_claim_refuses_bad_pair(client, fake_system):
+    from escalations import EscalationQueue, demo_pool
+
+    fake_system.escalations = EscalationQueue()
+    fake_system.operators = demo_pool()
+    fake_system.operators.get("op1").capacity = 0.1
+    escalation = fake_system.escalations.create("injection", "arrest", 0.9)
+
+    response = client.post(f"/escalations/{escalation.id}/claim", json={"operator": "op1"})
+
+    assert response.status_code == 409
+    assert "плохая пара" in response.json()["detail"]
+
+
+def test_claim_unknown_operator(client, fake_system):
+    from escalations import EscalationQueue, demo_pool
+
+    fake_system.escalations = EscalationQueue()
+    fake_system.operators = demo_pool()
+    escalation = fake_system.escalations.create("injection", "arrest", 0.2)
+
+    response = client.post(f"/escalations/{escalation.id}/claim", json={"operator": "op99"})
+
+    assert response.status_code == 422
+
+
+def test_list_shows_candidates(client, fake_system):
+    from escalations import EscalationQueue, demo_pool
+
+    fake_system.escalations = EscalationQueue()
+    fake_system.operators = demo_pool()
+    fake_system.escalations.create("injection", "arrest", 0.2)
+
+    items = client.get("/escalations").json()["items"]
+
+    assert items[0]["candidates"], "кандидаты должны считаться"
+    assert {"operator", "cost"} <= set(items[0]["candidates"][0])

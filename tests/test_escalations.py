@@ -10,6 +10,7 @@ if str(ROOT) not in sys.path:
 from escalations import (  # noqa: E402
     REASONS,
     EscalationQueue,
+    demo_pool,
     estimate_tone,
     infer_topic,
 )
@@ -119,6 +120,63 @@ class PipelineHooks(unittest.TestCase):
         escalation = system.escalations.list()[0]
         self.assertEqual(escalation.topic, "arrest")
         self.assertGreater(escalation.tone, 0.5)
+
+
+class Pool(unittest.TestCase):
+    def setUp(self):
+        self.pool = demo_pool()
+        self.queue = EscalationQueue()
+
+    def test_pool_has_operators_with_skills(self):
+        self.assertEqual(len(self.pool.list()), 6)
+        self.assertTrue(all(operator.skills for operator in self.pool.list()))
+
+    def test_suggest_returns_at_most_three_sorted(self):
+        escalation = self.queue.create("injection", "arrest", 0.2)
+
+        suggestions = self.pool.suggest(escalation)
+
+        self.assertLessEqual(len(suggestions), 3)
+        costs = [item["cost"] for item in suggestions]
+        self.assertEqual(costs, sorted(costs))
+
+    def test_specialist_is_cheaper_than_stranger(self):
+        escalation = self.queue.create("injection", "arrest", 0.2)
+        suggestions = {item["operator"]: item["cost"] for item in self.pool.suggest(escalation, limit=6)}
+
+        self.assertLess(suggestions["op1"], suggestions["op5"])
+
+    def test_banned_operator_is_not_suggested(self):
+        """Вымотанному оператору злой клиент не предлагается вообще."""
+        exhausted = self.pool.get("op1")
+        exhausted.capacity = 0.1
+        escalation = self.queue.create("injection", "arrest", 0.9)
+
+        suggested = {item["operator"] for item in self.pool.suggest(escalation, limit=6)}
+
+        self.assertNotIn("op1", suggested)
+
+    def test_allow_refuses_bad_pair(self):
+        self.pool.get("op1").capacity = 0.1
+        escalation = self.queue.create("injection", "arrest", 0.9)
+
+        allowed, reason = self.pool.allow(escalation, "op1")
+
+        self.assertFalse(allowed)
+        self.assertIn("плохая пара", reason)
+
+    def test_allow_refuses_unknown_operator(self):
+        escalation = self.queue.create("injection", "arrest", 0.1)
+
+        allowed, reason = self.pool.allow(escalation, "op99")
+
+        self.assertFalse(allowed)
+        self.assertIn("нет такого оператора", reason)
+
+    def test_consume_lowers_capacity(self):
+        self.pool.consume("op2", tone=0.9)
+
+        self.assertLess(self.pool.get("op2").capacity, 0.8)
 
 
 if __name__ == "__main__":

@@ -9,6 +9,8 @@
 ругательства и ключевые слова. Это грубо, зато предсказуемо и объяснимо —
 оператору показывают не «модель решила, что клиент злой», а конкретный признак.
 """
+from __future__ import annotations
+
 import threading
 import time
 from dataclasses import dataclass, field
@@ -60,6 +62,86 @@ def infer_topic(mode: str, text: str) -> str:
         if any(keyword in lowered for keyword in keywords):
             return topic
     return "bank"
+
+
+@dataclass
+class OperatorPool:
+    """Пул операторов для подсказки: кого предлагать и кому нельзя.
+
+    Это демонстрационный пул: компетенции и запас сил заданы, а не измерены.
+    В бою здесь была бы загрузка из системы операторов.
+    """
+
+    clock: object = time.monotonic
+    operators: dict = field(default_factory=dict)
+
+    def add(self, operator) -> None:
+        self.operators[operator.id] = operator
+
+    def get(self, operator_id: str):
+        return self.operators.get(operator_id)
+
+    def list(self) -> list:
+        return sorted(self.operators.values(), key=lambda operator: operator.id)
+
+    def _task(self, escalation: Escalation):
+        from escalation import Task
+
+        return Task(
+            id=escalation.id,
+            topic=escalation.topic,
+            tone=escalation.tone,
+            arrived=escalation.created_at,
+        )
+
+    def suggest(self, escalation: Escalation, limit: int = 3) -> list[dict]:
+        """Топ кандидатов с ценой. Пусто — если все варианты запрещены."""
+        from escalation import candidates
+
+        task = self._task(escalation)
+        return [
+            {"operator": operator_id, "cost": value}
+            for operator_id, value in candidates(task, self.list(), self.clock(), limit)
+        ]
+
+    def allow(self, escalation: Escalation, operator_id: str) -> tuple[bool, str]:
+        """Можно ли отдать эту эскалацию этому оператору."""
+        from escalation import cost
+
+        operator = self.get(operator_id)
+        if operator is None:
+            return False, "нет такого оператора"
+        if cost(self._task(escalation), operator, self.clock()) == float("inf"):
+            return False, "плохая пара: злой клиент и оператор без запаса сил"
+        return True, ""
+
+    def consume(self, operator_id: str, tone: float) -> None:
+        """После взятия запас сил падает: тяжёлый клиент дороже."""
+        operator = self.get(operator_id)
+        if operator is None:
+            return
+        operator.capacity = max(0.0, operator.capacity - (0.30 if tone >= 0.7 else 0.10))
+        operator.handled += 1
+
+
+def demo_pool(count: int = 6) -> OperatorPool:
+    """Демонстрационный пул: у каждого один-два профильных навыка."""
+    from escalation import Operator
+
+    skills = [
+        frozenset({"arrest", "payout"}),
+        frozenset({"arrest"}),
+        frozenset({"refund", "card"}),
+        frozenset({"card"}),
+        frozenset({"pizza"}),
+        frozenset({"bank", "payout"}),
+    ]
+    pool = OperatorPool()
+    for index in range(count):
+        pool.add(
+            Operator(id=f"op{index + 1}", skills=skills[index % len(skills)])
+        )
+    return pool
 
 
 @dataclass

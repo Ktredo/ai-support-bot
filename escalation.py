@@ -128,3 +128,16 @@ def pick(policy: str, task: Task, free: list[Operator], now: float) -> Operator 
 
 
 POLICIES = ("fifo", "skill", "cost")
+
+
+def candidates(task: Task, operators, now: float, limit: int = 3) -> list[tuple[str, float]]:
+    """Кандидаты с ценой, от лучшего к худшему. Запрещённые не попадают."""
+    scored = []
+    for operator in operators:
+        value = cost(task, operator, now)
+        if value == float("inf"):
+            continue
+        scored.append((operator.id, round(value, 3)))
+
+    scored.sort(key=lambda item: (item[1], item[0]))
+    return scored[:limit]
