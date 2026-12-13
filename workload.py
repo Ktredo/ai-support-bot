@@ -17,7 +17,16 @@
 Это прокси, а не измерение выгорания. Его валидность неизвестна, пока не
 сверена с внешним исходом (текучесть, больничные). Поэтому число годится для
 балансировки нагрузки и не годится для наказаний.
+
+Что проверено, а что нет. Проверка на публичном датасете (86 тысяч тикетов с
+агентами, временем ответа и CSAT) дала корреляцию дрейфа с оценкой **0.00**:
+у «замедлившихся» и у «в норме» средний CSAT одинаковый. Датасет оказался
+синтетическим — поле оценки агента константа во всех строках, — поэтому сигнала
+в нём нет и вывод о жизни сделать нельзя. Итог: **вес дрейфа не валидирован**,
+это объявленная гипотеза. CSAT измеряется напрямую, поэтому его вес законен.
 """
+import os
+from dataclasses import dataclass
 from statistics import median
 
 SHORT_WINDOW = 2 * 3600          # два часа — где ищем отклонение
@@ -26,11 +35,44 @@ MIN_SAMPLES = 3                  # меньше трёх точек — меди
 HEAVY_TONE = 0.7
 MAX_DRIFT = 3.0                  # страховка от одной аномальной недели
 
-# Веса слагаемых. Сумма 1.0, чтобы нагрузка была в диапазоне 0..1.
-W_DRIFT = 0.4
-W_HEAVY = 0.25
-W_TAKE = 0.15
-W_QUALITY = 0.2
+
+@dataclass(frozen=True)
+class Weights:
+    """Веса слагаемых нагрузки. Выносятся в конфиг, потому что часть из них
+    не проверена на реальных данных."""
+
+    drift: float = 0.4
+    heavy: float = 0.25
+    take: float = 0.15
+    quality: float = 0.2
+
+    def total(self) -> float:
+        return self.drift + self.heavy + self.take + self.quality
+
+
+DEFAULT_WEIGHTS = Weights()
+
+# Эти слагаемые не проверены на данных, где есть сигнал. Пока это гипотезы.
+UNVALIDATED = ("drift", "take")
+
+
+def weights_from_env(env=None) -> Weights:
+    """Веса из окружения: WORKLOAD_W_DRIFT, _HEAVY, _TAKE, _QUALITY."""
+    source = os.environ if env is None else env
+
+    def read(name: str, fallback: float) -> float:
+        try:
+            value = float(source.get(name, fallback))
+        except (TypeError, ValueError):
+            return fallback
+        return max(0.0, value)
+
+    return Weights(
+        drift=read("WORKLOAD_W_DRIFT", DEFAULT_WEIGHTS.drift),
+        heavy=read("WORKLOAD_W_HEAVY", DEFAULT_WEIGHTS.heavy),
+        take=read("WORKLOAD_W_TAKE", DEFAULT_WEIGHTS.take),
+        quality=read("WORKLOAD_W_QUALITY", DEFAULT_WEIGHTS.quality),
+    )
 
 
 def _values(events, now: float, window: float) -> list[float]:
@@ -74,15 +116,25 @@ def quality(ratings, now: float) -> float:
     return max(0.0, min(1.0, median(scores) / 5.0))
 
 
-def load_index(*, drift_ratio: float, heavy: float, taken: float, rated: float) -> float:
+def load_index(
+    *,
+    drift_ratio: float,
+    heavy: float,
+    taken: float,
+    rated: float,
+    weights: Weights | None = None,
+) -> float:
     """Нагрузка 0..1 из четырёх наблюдаемых слагаемых."""
+    weights = weights or DEFAULT_WEIGHTS
+    total = weights.total() or 1.0
+
     value = (
-        W_DRIFT * max(0.0, drift_ratio - 1.0) / (MAX_DRIFT - 1.0)
-        + W_HEAVY * heavy
-        + W_TAKE * (1.0 - taken)
-        + W_QUALITY * (1.0 - rated)
+        weights.drift * max(0.0, drift_ratio - 1.0) / (MAX_DRIFT - 1.0)
+        + weights.heavy * heavy
+        + weights.take * (1.0 - taken)
+        + weights.quality * (1.0 - rated)
     )
-    return max(0.0, min(1.0, value))
+    return max(0.0, min(1.0, value / total))
 
 
 def capacity(
@@ -93,6 +145,7 @@ def capacity(
     offered: int,
     claimed: int,
     now: float,
+    weights: Weights | None = None,
 ) -> float:
     """Запас сил 0..1. 1.0 — как обычно, 0.0 — на пределе."""
     load = load_index(
@@ -100,12 +153,16 @@ def capacity(
         heavy=heavy_share(heavy, responses, now),
         taken=take_rate(offered, claimed),
         rated=quality(ratings, now),
+        weights=weights,
     )
     return round(1.0 - load, 3)
 
 
-def explain(*, responses, heavy, ratings, offered: int, claimed: int, now: float) -> dict:
+def explain(
+    *, responses, heavy, ratings, offered: int, claimed: int, now: float, weights: Weights | None = None
+) -> dict:
     """Почему такой запас: для оператора и для разбора."""
+    weights = weights or DEFAULT_WEIGHTS
     drift_ratio = drift(responses, now)
     heavy_value = heavy_share(heavy, responses, now)
     taken = take_rate(offered, claimed)
@@ -123,5 +180,13 @@ def explain(*, responses, heavy, ratings, offered: int, claimed: int, now: float
             offered=offered,
             claimed=claimed,
             now=now,
+            weights=weights,
         ),
+        "weights": {
+            "drift": weights.drift,
+            "heavy": weights.heavy,
+            "take": weights.take,
+            "quality": weights.quality,
+        },
+        "unvalidated": list(UNVALIDATED),
     }

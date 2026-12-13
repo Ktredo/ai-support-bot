@@ -105,6 +105,7 @@ class OperatorPool:
         """
         import workload
 
+        weights = workload.weights_from_env()
         now = self.clock()
         for operator in self.operators.values():
             operator.capacity = workload.capacity(
@@ -114,6 +115,7 @@ class OperatorPool:
                 offered=self.offered.get(operator.id, 0),
                 claimed=self.claimed.get(operator.id, 0),
                 now=now,
+                weights=weights,
             )
 
     def state(self, operator_id: str) -> dict:
@@ -127,6 +129,7 @@ class OperatorPool:
             offered=self.offered.get(operator_id, 0),
             claimed=self.claimed.get(operator_id, 0),
             now=self.clock(),
+            weights=workload.weights_from_env(),
         )
 
     def offer(self, operator_ids) -> None:

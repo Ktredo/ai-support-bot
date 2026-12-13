@@ -46,6 +46,63 @@ def feed(pool, operator_id, *, base=60.0, recent=60.0, recent_count=3, heavy=Fal
             pool.ratings.setdefault(operator_id, []).append((now - 600 + index, rating))
 
 
+class Weights(unittest.TestCase):
+    """Веса вынесены в конфиг, потому что часть из них не проверена."""
+
+    def test_defaults(self):
+        weights = workload.weights_from_env({})
+
+        self.assertEqual(weights.drift, 0.4)
+        self.assertAlmostEqual(weights.total(), 1.0)
+
+    def test_reads_environment(self):
+        weights = workload.weights_from_env({"WORKLOAD_W_DRIFT": "0.1", "WORKLOAD_W_QUALITY": "0.5"})
+
+        self.assertEqual(weights.drift, 0.1)
+        self.assertEqual(weights.quality, 0.5)
+
+    def test_broken_value_falls_back(self):
+        weights = workload.weights_from_env({"WORKLOAD_W_DRIFT": "много"})
+
+        self.assertEqual(weights.drift, 0.4)
+
+    def test_negative_is_clamped(self):
+        weights = workload.weights_from_env({"WORKLOAD_W_DRIFT": "-5"})
+
+        self.assertEqual(weights.drift, 0.0)
+
+    def test_zero_drift_weight_ignores_drift(self):
+        """Если дрейф не нужен, он не должен влиять на запас сил."""
+        without = workload.Weights(drift=0.0, heavy=0.25, take=0.15, quality=0.2)
+        with_drift = workload.Weights(drift=0.4, heavy=0.25, take=0.15, quality=0.2)
+
+        slow_without = workload.load_index(
+            drift_ratio=3.0, heavy=0, taken=1, rated=1, weights=without
+        )
+        slow_with = workload.load_index(
+            drift_ratio=3.0, heavy=0, taken=1, rated=1, weights=with_drift
+        )
+
+        self.assertEqual(slow_without, 0.0)
+        self.assertGreater(slow_with, 0.0)
+
+    def test_weights_are_normalised(self):
+        """Сумма весов не обязана быть единицей: нагрузка всё равно 0..1."""
+        heavy = workload.Weights(drift=4.0, heavy=2.5, take=1.5, quality=2.0)
+
+        value = workload.load_index(drift_ratio=3, heavy=1, taken=0, rated=0, weights=heavy)
+
+        self.assertLessEqual(value, 1.0)
+
+    def test_explain_marks_unvalidated(self):
+        state = workload.explain(
+            responses=[], heavy=[], ratings=[], offered=0, claimed=0, now=0.0
+        )
+
+        self.assertEqual(state["unvalidated"], ["drift", "take"])
+        self.assertIn("weights", state)
+
+
 class Tone(unittest.TestCase):
     def test_calm_text_is_low(self):
         self.assertLess(estimate_tone("Почему списали деньги?"), 0.2)
