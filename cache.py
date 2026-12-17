@@ -31,23 +31,28 @@ class AnswerCache:
     def key(self, question: str, mode: str | None, version: str) -> str:
         return make_key(question, mode, version)
 
-    def get(self, key: str):
+    def get(self, key: str, check=None):
+        """Значение по ключу. check(штамп) решает, годится ли запись до сих пор."""
         with self._lock:
             entry = self._items.get(key)
             if entry is None:
                 return None
-            stored_at, value = entry
+            stored_at, value, stamp = entry
             if self.clock() - stored_at > self.ttl:
+                self._items.pop(key, None)
+                return None
+            if check is not None and not check(stamp):
                 self._items.pop(key, None)
                 return None
             return value
 
-    def put(self, key: str, value: tuple) -> None:
+    def put(self, key: str, value: tuple, stamp=None) -> None:
+        """stamp — чем подтверждается запись (статья с её хешем или версия базы)."""
         with self._lock:
-            if len(self._items) >= self.maxsize:
+            if len(self._items) >= self.maxsize and key not in self._items:
                 oldest = min(self._items.items(), key=lambda item: item[1][0])[0]
                 self._items.pop(oldest, None)
-            self._items[key] = (self.clock(), value)
+            self._items[key] = (self.clock(), value, stamp)
 
     def clear(self) -> None:
         with self._lock:

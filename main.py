@@ -1,4 +1,5 @@
 # main.py
+import hashlib
 import os
 import re
 import time
@@ -109,7 +110,7 @@ class SupportSystem:
         first_turn = not self.get_memory(user_id)
         cache_key_value = self._cache_key(client_question, mode) if first_turn else None
         if cache_key_value:
-            cached = self.cache.get(cache_key_value)
+            cached = self.cache.get(cache_key_value, check=self._stamp_ok)
             metrics.inc("support_cache_total", result="hit" if cached else "miss")
             if cached:
                 logger.info("Ответ из кэша, модель не вызывалась")
@@ -142,7 +143,11 @@ class SupportSystem:
                 if injection_suspected:
                     note += f" (в вопросе признаки инъекции: {injection_reason})"
                 result = (fast.question, fast.answer, note)
-                self._remember(cache_key_value, result)
+                self._remember(
+                    cache_key_value,
+                    result,
+                    ("article", mode, fast.question, _digest(fast.answer)),
+                )
                 return result
             metrics.inc("support_fastpath_total", result="blocked")
             logger.warning(f"Быстрый путь заблокирован фильтром ({guard_reason}) — идем обычным путем")
@@ -167,7 +172,7 @@ class SupportSystem:
                 if injection_suspected:
                     note += f" (в вопросе признаки инъекции: {injection_reason})"
                 result = (client_question, rendered.text, note)
-                self._remember(cache_key_value, result)
+                self._remember(cache_key_value, result, ("kb", getattr(self.rag, "version", "noversion")))
                 return result
             metrics.inc("support_template_total", result="refused")
             logger.warning(f"Шаблон отклонен ({rendered.reason}) — идем обычным путем")
@@ -304,20 +309,50 @@ CRM: {account_info}
                 op_note += f"\nЭскалация: {escalation_id} ({escalation_reason})."
 
         result = (search_query, client_answer, op_note)
-        self._remember(cache_key_value, result)
+        self._remember(cache_key_value, result, ("kb", getattr(self.rag, "version", "noversion")))
         return result
 
     def _cache_key(self, question: str, mode: str):
-        """Ключ кэша или None, если кэш выключен (в тестах его нет)."""
+        """Ключ кэша или None, если кэш выключен (в тестах его нет).
+
+        Версия базы в ключ больше не входит: иначе правка одной статьи
+        выкидывает весь кэш. Запись сама подтверждает себя штампом — для
+        ответа из статьи это её хеш, для остальных — версия базы.
+        """
         cache = getattr(self, "cache", None)
         if cache is None:
             return None
-        version = getattr(self.rag, "version", "noversion")
-        return cache.key(question, mode, version)
+        return cache.key(question, mode, "live")
 
-    def _remember(self, key, result) -> None:
+    def _stamp_ok(self, stamp) -> bool:
+        """Годится ли кэш-запись: статья не изменилась, база не пересобралась."""
+        if stamp is None:
+            return True
+
+        kind = stamp[0]
+        if kind == "kb":
+            return stamp[1] == getattr(self.rag, "version", "noversion")
+
+        if kind == "article":
+            _, article_mode, article_question, digest = stamp
+            try:
+                items = self.rag.qa_items(article_mode)
+            except Exception:
+                return False
+            for candidate_question, answer in items:
+                if candidate_question == article_question:
+                    return _digest(answer) == digest
+            return False
+
+        return False
+
+    def _remember(self, key, result, stamp=None) -> None:
         if key:
-            self.cache.put(key, result)
+            self.cache.put(key, result, stamp)
+
+
+def _digest(text: str) -> str:
+    return hashlib.sha1((text or "").encode("utf-8")).hexdigest()[:12]
 
 
 if __name__ == "__main__":
