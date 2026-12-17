@@ -12,6 +12,7 @@
 """
 import argparse
 import random
+import statistics
 
 import escalation as policy_lib
 from escalation import BAD_PAIR_TONE, LOW_CAPACITY, POLICIES, Operator, Report, Task
@@ -124,6 +125,9 @@ def simulate(policy: str, operators: list[Operator], tasks: list[Task]) -> Repor
                 break
 
     report.unassigned = len(pending)
+    # Невыполненные ждали до конца прогона: считать только назначенные — значит
+    # выбирать лучших и хвалить политику, которая просто бросила трудные задачи.
+    report.pending_waits = [max(0.0, now - task.arrived) for task in pending]
     report.loads = [operator.handled for operator in operators]
     return report
 
@@ -134,41 +138,59 @@ def main() -> int:
     parser.add_argument("--operators", type=int, default=12)
     parser.add_argument("--horizon", type=float, default=900.0)
     parser.add_argument("--seed", type=int, default=7)
+    parser.add_argument("--seeds", type=int, default=5)
     args = parser.parse_args()
 
-    rng = random.Random(args.seed)
-    tasks = make_tasks(args.tasks, args.horizon, rng)
     base_operators = make_operators(args.operators, random.Random(args.seed))
 
-    print(f"операторов: {args.operators}, горизонт: {args.horizon:.0f} с, сид: {args.seed}")
-    print("половина прогона — загрузка выше ёмкости, половина — ниже: политика")
-    print("имеет значение только там, где есть свободные руки.")
+    print(
+        f"операторов: {args.operators}, горизонт: {args.horizon:.0f} с, "
+        f"сидов: {args.seeds} (с {args.seed} по {args.seed + args.seeds - 1})"
+    )
+    print("политика имеет значение только там, где есть свободные руки: половина")
+    print("прогона — выше ёмкости, половина — ниже.")
     print()
 
     header = (
-        f"{'задач':>6} {'политика':9} {'назначено':>10} {'ожидание':>10} {'p95':>7} "
-        f"{'не тот':>8} {'плохих':>8} {'разброс':>9} {'очередь':>9}"
+        f"{'задач':>6} {'политика':9} {'ожидание':>16} {'из них >10м':>12} "
+        f"{'не тот':>8} {'плохих':>8} {'брошено':>9}"
     )
     print(header)
     print("-" * len(header))
 
     for count in (args.tasks, args.tasks // 3):
-        burst = make_tasks(count, args.horizon, random.Random(args.seed + 1))
         for policy_name in POLICIES:
-            operators = [
-                Operator(id=operator.id, skills=operator.skills) for operator in base_operators
-            ]
-            report = simulate(policy_name, operators, burst)
+            waits, p95s, misroutes, bad_pairs, unassigned, slow = [], [], [], [], [], []
+
+            for offset in range(args.seeds):
+                burst = make_tasks(count, args.horizon, random.Random(args.seed + 1 + offset))
+                operators = [
+                    Operator(id=operator.id, skills=operator.skills)
+                    for operator in base_operators
+                ]
+                report = simulate(policy_name, operators, burst)
+                everything = report.waits + report.pending_waits
+                waits.append(statistics.mean(everything) if everything else 0.0)
+                p95s.append(report.p95_wait)
+                misroutes.append(report.misroute_rate)
+                bad_pairs.append(report.bad_pairs)
+                unassigned.append(report.unassigned)
+                slow.append(sum(1 for value in everything if value > 600) / max(1, len(everything)))
+
+            spread = statistics.stdev(waits) if len(waits) > 1 else 0.0
+            wait_text = f"{statistics.mean(waits):7.1f}±{spread:<7.1f}"
             print(
-                f"{count:6} {policy_name:9} {report.assigned:10} {report.mean_wait:9.1f}s "
-                f"{report.p95_wait:6.1f}s {report.misroute_rate:7.0%} "
-                f"{report.bad_pairs:8} {report.load_spread:9.1f} {report.unassigned:9}"
+                f"{count:6} {policy_name:9} {wait_text:>16} "
+                f"{statistics.mean(slow):11.0%} {statistics.mean(misroutes):7.0%} "
+                f"{statistics.mean(bad_pairs):8.1f} {statistics.mean(unassigned):9.1f}"
             )
         print()
 
+    print("ожидание — секунды по всем задачам (брошенные ждут до конца), среднее±отклонение")
+    print(">10м — доля задач, ждавших больше десяти минут: рост означает голодание")
     print("не тот — доля задач, ушедших оператору без нужного навыка")
     print("плохих — злой клиент к оператору с запасом сил ниже 0.3")
-    print("разброс — среднеквадратичное отклонение числа задач по операторам")
+    print("брошено — сколько задач осталось без назначения к концу прогона")
     return 0
 
 

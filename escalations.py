@@ -161,13 +161,22 @@ class OperatorPool:
         return suggestions
 
     def allow(self, escalation: Escalation, operator_id: str) -> tuple[bool, str]:
-        """Можно ли отдать эту эскалацию этому оператору."""
-        from escalation import cost
+        """Можно ли отдать эту эскалацию этому оператору.
+
+        Белый список: навык по теме обязателен, плохая пара запрещена. Нет
+        навыка — отказ, а не «пусть попробует»: молчаливая надежда, что
+        справится, это и есть «запрет только изменённых».
+        """
+        from escalation import allowed, cost
 
         self.refresh()
         operator = self.get(operator_id)
         if operator is None:
             return False, "нет такого оператора"
+        if not allowed(self._task(escalation), operator):
+            if escalation.topic not in operator.skills:
+                return False, f"нет навыка по теме «{escalation.topic}»"
+            return False, "плохая пара: злой клиент и оператор без запаса сил"
         if cost(self._task(escalation), operator, self.clock()) == float("inf"):
             return False, "плохая пара: злой клиент и оператор без запаса сил"
         return True, ""

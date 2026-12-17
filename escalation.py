@@ -64,6 +64,7 @@ class Report:
     misroutes: int = 0
     bad_pairs: int = 0
     waits: list[float] = field(default_factory=list)
+    pending_waits: list[float] = field(default_factory=list)
     loads: list[int] = field(default_factory=list)
 
     @property
@@ -107,6 +108,21 @@ def cost(task: Task, operator: Operator, now: float) -> float:
     return ALPHA * gap + BETA * wait + GAMMA * risk
 
 
+def allowed(task: Task, operator: Operator) -> bool:
+    """Белый список: эту пару вообще можно назначить.
+
+    ПАНТЕОН (WILD-DECISION-SAFE): запрет только плохой пары пропускает вред в
+    12 случаях из 13, а безопасный режим — белый список — даёт 0 в 13. Поэтому
+    «кроме этой пары можно всё» заменяется на «можно только это»: навык есть и
+    пара не запрещена. Всё остальное — ждать или супервизору.
+    """
+    if task.topic not in operator.skills:
+        return False
+    if task.tone >= BAD_PAIR_TONE and operator.capacity <= LOW_CAPACITY:
+        return False
+    return True
+
+
 def pick(policy: str, task: Task, free: list[Operator], now: float) -> Operator | None:
     """Кого выбрать. None — никого, задача ждёт или уходит супервизору."""
     if not free:
@@ -125,16 +141,25 @@ def pick(policy: str, task: Task, free: list[Operator], now: float) -> Operator 
         best = min(scored, key=lambda item: (item[0], item[1]))
         return None if best[0] == float("inf") else best[2]
 
+    if policy == "safe":
+        permitted = [operator for operator in free if allowed(task, operator)]
+        if not permitted:
+            return None
+        scored = [(cost(task, operator, now), operator.id, operator) for operator in permitted]
+        return min(scored, key=lambda item: (item[0], item[1]))[2]
+
     raise ValueError(f"неизвестная политика: {policy}")
 
 
-POLICIES = ("fifo", "skill", "cost")
+POLICIES = ("fifo", "skill", "cost", "safe")
 
 
 def candidates(task: Task, operators, now: float, limit: int = 3) -> list[tuple[str, float]]:
-    """Кандидаты с ценой, от лучшего к худшему. Запрещённые не попадают."""
+    """Кандидаты с ценой, от лучшего к худшему. Только из белого списка."""
     scored = []
     for operator in operators:
+        if not allowed(task, operator):
+            continue
         value = cost(task, operator, now)
         if value == float("inf"):
             continue

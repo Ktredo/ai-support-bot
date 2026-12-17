@@ -254,13 +254,13 @@ class Pool(unittest.TestCase):
         costs = [item["cost"] for item in suggestions]
         self.assertEqual(costs, sorted(costs))
 
-    def test_specialist_is_cheaper_than_stranger(self):
-        suggestions = {
-            item["operator"]: item["cost"]
-            for item in self.pool.suggest(self.queue.create("injection", "arrest", 0.2), limit=6)
-        }
+    def test_only_skilled_operators_are_suggested(self):
+        """Белый список: чужие по теме в кандидаты не попадают вовсе."""
+        suggestions = self.pool.suggest(self.queue.create("injection", "arrest", 0.2), limit=6)
 
-        self.assertLess(suggestions["op1"], suggestions["op5"])
+        self.assertTrue(suggestions)
+        for item in suggestions:
+            self.assertIn("arrest", self.pool.get(item["operator"]).skills)
 
     def test_suggest_counts_offers(self):
         self.pool.suggest(self.queue.create("injection", "arrest", 0.2))
@@ -291,6 +291,13 @@ class Pool(unittest.TestCase):
 
         self.assertFalse(allowed)
         self.assertIn("нет такого оператора", reason)
+
+    def test_allow_refuses_operator_without_skill(self):
+        """Белый список: без навыка по теме — отказ, а не «пусть попробует»."""
+        allowed, reason = self.pool.allow(self.queue.create("injection", "card", 0.1), "op2")
+
+        self.assertFalse(allowed)
+        self.assertIn("нет навыка", reason)
 
     def test_resolve_feeds_the_model(self):
         self.pool.claim("op1", 0.5)

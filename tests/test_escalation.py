@@ -74,6 +74,42 @@ class Policies(unittest.TestCase):
         self.assertIsNone(pick("fifo", task(), [], 0.0))
 
 
+class SafePolicy(unittest.TestCase):
+    """Белый список вместо запрета только плохой пары (WILD-DECISION-SAFE)."""
+
+    def test_operator_without_skill_is_not_allowed(self):
+        self.assertFalse(escalation.allowed(task("card"), operator(skills=("arrest",))))
+
+    def test_matching_skill_is_allowed(self):
+        self.assertTrue(escalation.allowed(task("arrest"), operator(skills=("arrest",))))
+
+    def test_bad_pair_is_not_allowed(self):
+        self.assertFalse(
+            escalation.allowed(task("arrest", tone=0.9), operator(skills=("arrest",), capacity=0.1))
+        )
+
+    def test_safe_policy_never_picks_a_stranger(self):
+        wrong = operator("a", skills=("card",))
+
+        self.assertIsNone(pick("safe", task("arrest"), [wrong], 0.0))
+
+    def test_safe_policy_picks_matching_operator(self):
+        wrong = operator("a", skills=("card",))
+        right = operator("b", skills=("arrest",))
+
+        self.assertEqual(pick("safe", task("arrest"), [wrong, right], 0.0).id, "b")
+
+    def test_safe_policy_has_no_misroutes_and_no_bad_pairs(self):
+        rng = random.Random(7)
+        tasks = sim.make_tasks(300, 900.0, rng)
+        operators = sim.make_operators(12, random.Random(7))
+
+        report = sim.simulate("safe", operators, tasks)
+
+        self.assertEqual(report.misroutes, 0)
+        self.assertEqual(report.bad_pairs, 0)
+
+
 class Simulation(unittest.TestCase):
     def run_policy(self, name, count=120):
         rng = random.Random(7)
