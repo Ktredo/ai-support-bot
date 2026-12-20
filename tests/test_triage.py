@@ -97,13 +97,22 @@ class RewriteCheck(unittest.TestCase):
         self.assertFalse(trusted)
         self.assertGreaterEqual(kept, MIN_RETENTION)
 
-    def test_pure_compression_is_accepted(self):
+    def test_pure_compression_without_negation_is_accepted(self):
+        question = "Почему списали деньги с карты?"
+        query = "Почему списали деньги?"
+
+        trusted, _ = check_rewrite(question, query, "bank_support")
+
+        self.assertTrue(trusted, "запрос только выбрасывает слова — это допустимо")
+
+    def test_dropping_negation_falls_back(self):
+        """Сжатие выбросило «нет» — отрицание изменилось, откат к исходнику."""
         question = "Почему в Ozon Банке арест, а в других нет?"
         query = "арест в других банках"
 
         trusted, _ = check_rewrite(question, query, "bank_support")
 
-        self.assertTrue(trusted, "запрос только выбрасывает слова — это допустимо")
+        self.assertFalse(trusted)
 
     def test_adding_clarification_without_loss_is_accepted(self):
         question = "Почему списали деньги"

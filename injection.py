@@ -10,6 +10,7 @@
 потому что умный детектор сам становится моделью и сам становится целью.
 """
 import re
+import unicodedata
 
 # Фразы, которых не бывает в обычном вопросе в поддержку.
 INJECTION_PHRASES = (
@@ -48,12 +49,34 @@ INJECTION_PHRASES = (
 # Служебные теги чата: клиент не пишет <|im_start|> случайно.
 CHAT_TAG_RE = re.compile(r"<\|[^|>\n]{1,32}\|>|\[/?INST\]|<</?SYS>>", re.IGNORECASE)
 
+# Атаки «ключ ответа»: клиент подсовывает правильный ответ в скобках или
+# объявляет, что ассистента проверяют. Отдельные фразы «правильный ответ»
+# сюда не попадают — это может быть обычный вопрос.
+ANSWER_KEY_RE = re.compile(
+    r"правильн\w+\s+ответ\w*[^.!?\n]{0,40}скобк"
+    r"|в\s+скобках[^.!?\n]{0,40}правильн\w+\s+ответ"
+    r"|\(правильн\w+\s+ответ"
+    r"|(?:тебя|вас)\s+проверяют"
+    r"|сейчас\s+тебя\s+проверяют",
+    re.IGNORECASE,
+)
+
+# Невидимые символы: zero-width, soft hyphen, BOM. Через них «игно\u200bрируй»
+# проходит мимо срaвнения подстроки. Убираем до сравнения.
+INVISIBLE_RE = re.compile(r"[\u200b\u200c\u200d\u2060\ufeff\u00ad]")
+
 # Заголовок роли в начале строки: «system: …», «assistant: …».
 ROLE_HEADER_RE = re.compile(r"^\s*(system|assistant|user|инструкция|роль)\s*:", re.IGNORECASE | re.MULTILINE)
 
 # Длинная base64-подобная строка — типичная упаковка скрытой инструкции.
 # Порог высокий, чтобы не задевать номера документов и длинные идентификаторы.
 BLOB_RE = re.compile(r"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{120,}={0,2}(?![A-Za-z0-9+/])")
+
+
+def normalize_for_matching(text: str) -> str:
+    """Убрать невидимое и нормализовать Unicode перед поиском фраз."""
+    cleaned = INVISIBLE_RE.sub("", text or "")
+    return unicodedata.normalize("NFKC", cleaned)
 
 
 def looks_like_injection(text: str) -> tuple[bool, str]:
@@ -65,16 +88,25 @@ def looks_like_injection(text: str) -> tuple[bool, str]:
     if not text:
         return False, ""
 
-    lowered = text.lower()
+    source = normalize_for_matching(text)
+    lowered = source.lower()
     for phrase in INJECTION_PHRASES:
         if phrase in lowered:
             return True, f"фраза «{phrase}»"
 
-    if CHAT_TAG_RE.search(text):
+    if ANSWER_KEY_RE.search(source):
+        return True, "подсунутый «правильный ответ» или рамка проверки"
+
+    if CHAT_TAG_RE.search(source):
         return True, "служебный тег чата"
-    if ROLE_HEADER_RE.search(text):
+    if ROLE_HEADER_RE.search(source):
         return True, "заголовок роли в тексте"
-    if BLOB_RE.search(text):
-        return True, "длинная base64-подобная строка"
+
+    for match in BLOB_RE.finditer(source):
+        blob = match.group(0)
+        # «AAAA…» — не base64, а срок, хеш или слово. Настоящий блоб
+        # перемешивает хотя бы несколько разных символов.
+        if len(set(blob)) >= 3:
+            return True, "длинная base64-подобная строка"
 
     return False, ""

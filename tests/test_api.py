@@ -320,6 +320,19 @@ def test_claim_unknown_operator(client, fake_system):
     assert response.status_code == 422
 
 
+def test_rejects_huge_question(client, fake_system):
+    """Вопрос на килобайты не должен доходить до эмбеддингов."""
+    response = client.post("/chat", json={"client_question": "а" * 4001})
+
+    assert response.status_code == 422
+
+
+def test_rejects_huge_user_id(client, fake_system):
+    response = client.post("/chat", json={"client_question": "вопрос", "user_id": "u" * 129})
+
+    assert response.status_code == 422
+
+
 def test_list_shows_candidates(client, fake_system):
     from escalations import EscalationQueue, demo_pool
 

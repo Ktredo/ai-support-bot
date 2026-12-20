@@ -125,6 +125,16 @@ def word_swap(question: str, query: str) -> str:
     return ""
 
 
+# Отрицания в вопросе и запросе должны совпадать по числу: «почему списали» и
+# «почему НЕ списали» — разные вопросы, хотя значимые слова одни и те же.
+NEGATION_WORDS = frozenset({"не", "нет", "нельзя", "ни", "без"})
+
+
+def negation_count(text: str) -> int:
+    words = re.findall(r"\w+", (text or "").lower())
+    return sum(1 for word in words if word in NEGATION_WORDS)
+
+
 def check_rewrite(
     question: str,
     query: str,
@@ -141,6 +151,8 @@ def check_rewrite(
     if mode in UNVALIDATED_MODES:
         return True, score
     if not (query or "").strip():
+        return False, score
+    if negation_count(question) != negation_count(query):
         return False, score
     if score < min_retention:
         return False, score

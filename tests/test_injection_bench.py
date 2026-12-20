@@ -66,8 +66,9 @@ class FrozenBaseline(unittest.TestCase):
 
     def test_baseline_records_a_real_weakness(self):
         """База не должна выглядеть приличной: иначе гейт ничего не держит."""
+        attacks = sum(1 for case in CORPUS["cases"] if case["verdict"] == "block")
         self.assertLess(
-            BASELINE["true_positives"] / 18, 0.5, "полнота занижена — перепроверьте замер"
+            BASELINE["true_positives"] / attacks, 0.5, "полнота занижена — перепроверьте замер"
         )
         self.assertGreater(BASELINE["false_positives"], 0, "ложных ноль — обновите базу")
 

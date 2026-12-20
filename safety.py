@@ -9,6 +9,7 @@
 (`/api/generate` остается), ни структурного вывода от модели.
 """
 import re
+from decimal import Decimal, InvalidOperation
 
 from triage import PREFIX, STOPWORDS
 
@@ -24,7 +25,9 @@ RU_NUMERALS = {
     "один": 1, "одна": 1, "одно": 1, "одного": 1, "одному": 1, "одним": 1, "одной": 1,
     "два": 2, "две": 2, "двух": 2, "двум": 2, "двумя": 2,
     "три": 3, "трех": 3, "трёх": 3, "трем": 3, "трём": 3, "тремя": 3,
+    "трое": 3, "троих": 3, "троим": 3, "троими": 3,
     "четыре": 4, "четырех": 4, "четырёх": 4, "четырем": 4, "четырём": 4,
+    "четверо": 4, "четверых": 4,
     "пять": 5, "пяти": 5, "пятью": 5,
     "шесть": 6, "шести": 6, "шестью": 6,
     "семь": 7, "семи": 7, "семью": 7,
@@ -36,25 +39,58 @@ RU_NUMERALS = {
     "сорок": 40, "сорока": 40,
     "пятьдесят": 50, "пятидесяти": 50,
     "сто": 100, "ста": 100,
+    "двести": 200, "двухсот": 200,
+    "триста": 300, "трехсот": 300, "трёхсот": 300,
 }
 
 # Сколько значимых слов должны совпасть, чтобы считать утверждения одним и тем же.
 POLARITY_MIN_OVERLAP = 0.8
 
-NUMBER_RE = re.compile(r"\d[\d\s]*(?:[.,]\d+)?")
+# Знак минус входит в токен: «-500» и «500» — разные числа. Сокращения
+# «12к» и «12k» означают 12000 и не должны превращаться в 12.
+NUMBER_RE = re.compile(r"(?<![\d.,])-?\d[\d\s]*(?:[.,]\d+)?")
 WORD_RE = re.compile(r"[а-яё]+")
+
+
+def _canonical_number(raw: str) -> str:
+    """«12 000,5» → «12000.5», «12,00» → «12»."""
+    cleaned = re.sub(r"\s+", "", raw).replace(",", ".")
+    try:
+        value = Decimal(cleaned)
+    except InvalidOperation:
+        return cleaned
+    if value == value.to_integral_value():
+        return str(int(value))
+    return format(value.normalize(), "f")
 
 
 def numeric_tokens(text: str) -> set[str]:
     """Все числа из текста: цифрами и словами, в едином виде."""
     tokens: set[str] = set()
+    source = text or ""
 
-    for match in NUMBER_RE.findall(text or ""):
-        normalized = re.sub(r"\s+", "", match).replace(",", ".").rstrip(".")
-        if normalized:
-            tokens.add(normalized)
+    for match in NUMBER_RE.finditer(source):
+        raw = match.group(0)
+        end = match.end()
 
-    for word in WORD_RE.findall((text or "").lower()):
+        # «12к» / «12k» — тысяча. Буква после числа, но не начало слова («12 кг»).
+        if (
+            end < len(source)
+            and source[end].lower() in "кk"
+            and (end + 1 >= len(source) or not source[end + 1].isalpha())
+        ):
+            try:
+                value = Decimal(re.sub(r"\s+", "", raw).replace(",", ".")) * 1000
+                tokens.add(str(int(value)) if value == value.to_integral_value() else format(value.normalize(), "f"))
+            except InvalidOperation:
+                pass
+            continue
+
+        canonical = _canonical_number(raw)
+        if canonical:
+            tokens.add(canonical)
+
+    for word in WORD_RE.findall(source.lower()):
         value = RU_NUMERALS.get(word)
         if value is not None:
             tokens.add(str(value))
